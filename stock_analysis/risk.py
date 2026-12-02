@@ -20,7 +20,8 @@ def risk_band(score: int) -> str:
 
 
 def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
-           hist: HistoryStats | None, market_cap: float | None) -> RiskResult:
+           hist: HistoryStats | None, market_cap: float | None,
+           financial: bool = False) -> RiskResult:
     """Rule-based risk flags. Each flag adds points; the score is transparent, not a forecast."""
     flags: list[tuple[int, str]] = []
 
@@ -43,16 +44,25 @@ def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
         elif s.max_dd_1y < -0.40:
             flag(3, f"Fell {abs(s.max_dd_1y):.0%} peak-to-trough this year")
         if s.sma50 and s.sma200 and s.price < s.sma200 and s.sma50 < s.sma200:
-            flag(5, "Downtrend: price and 50-day average are both below the 200-day average")
+            flag(7, "Downtrend: price and 50-day average are both below the 200-day average")
         if s.from_low < 0.10:
-            flag(4, "Trading within 10% of its 52-week low")
+            flag(5, "Trading within 10% of its 52-week low")
+        if s.from_high < -0.50:
+            flag(9, f"Price is {abs(s.from_high):.0%} below its 52-week high")
+        elif s.from_high < -0.35:
+            flag(6, f"Price is {abs(s.from_high):.0%} below its 52-week high")
+        if s.ret_1y is not None:
+            if s.ret_1y < -0.50:
+                flag(8, f"Down {abs(s.ret_1y):.0%} over the past year")
+            elif s.ret_1y < -0.30:
+                flag(5, f"Down {abs(s.ret_1y):.0%} over the past year")
     if market_cap:
         for floor, p in ((50e6, 12), (300e6, 7), (2e9, 2)):
             if market_cap < floor:
                 flag(p, f"Small company: market cap about ${market_cap / 1e6:,.0f}M")
                 break
     if f:
-        if f.ocf is not None and f.ocf < 0:
+        if f.ocf is not None and f.ocf < 0 and not financial:   # lenders/insurers: cash flow is not comparable
             flag(6 if (f.net_income or 0) >= 0 else 10, "Operating cash flow is negative")
             if f.cash and f.ocf:
                 runway = f.cash / abs(f.ocf)
@@ -64,7 +74,7 @@ def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
             flag(3, "Reported a net loss")
         if f.equity is not None and f.equity <= 0 and (f.debt or 0) > 0:
             flag(8, "Shareholder equity is zero or negative while carrying debt")
-        elif f.debt_to_equity is not None:
+        elif f.debt_to_equity is not None and not financial:
             if f.debt_to_equity > 3:
                 flag(10, f"Heavy debt: {f.debt_to_equity:.1f}x equity")
             elif f.debt_to_equity > 1.5:

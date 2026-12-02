@@ -23,6 +23,8 @@ class Report:
     signal: Signal
     name: str = ""
     cik: str = ""
+    sic: str = ""
+    financial: bool = False               # banks, lenders, insurers, REITs (SIC 6000-6799)
     issuer_type: str = "unknown"          # "operating" | "fund_or_trust" | "unknown"
     fundamentals: Fundamentals | None = None
     stats: StockStats | None = None
@@ -62,6 +64,8 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
         rep.issuer_type = "operating"
     elif FUND_WORDS.search(rep.name):
         rep.issuer_type = "fund_or_trust"
+    rep.sic = str(subs.get("sic") or "")
+    rep.financial = rep.sic.isdigit() and 6000 <= int(rep.sic) <= 6799 and int(rep.sic) != 6770
     rep.events = recent_events(subs, today)
 
     # --- stage 1: the buy ---------------------------------------------------------------
@@ -100,12 +104,12 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
             v["P/E"] = m / f.net_income
         if f.equity and f.equity > 0:
             v["P/B"] = m / f.equity
-        if f.revenue and f.revenue > 0 and f.debt is not None:
+        if f.revenue and f.revenue > 0 and f.debt is not None and not rep.financial:
             v["EV/Revenue"] = (m + (f.net_debt or 0.0)) / f.revenue
         rep.valuation = v
 
     # --- stage 4 + 5: risk and levels --------------------------------------------------
-    rep.risk = assess(f, s, rep.events, rep.history, rep.market_cap)
+    rep.risk = assess(f, s, rep.events, rep.history, rep.market_cap, financial=rep.financial)
     if s:
         band = rep.conviction[1] if rep.conviction else "Moderate"
         rep.levels = compute_levels(s, band, rep.risk.band, acfg)
@@ -176,8 +180,12 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
         if f:
             L.append(f"Revenue {usd(f.revenue)} ({pct(f.rev_growth)}), net income {usd(f.net_income)}"
                      + (f" ({pct(f.net_margin, False)} margin)" if f.net_margin is not None else ""))
-            L.append(f"Operating cash flow {usd(f.ocf)}, free cash flow {usd(f.fcf)}")
-            L.append(f"Cash {usd(f.cash)} vs debt {usd(f.debt)}; equity {usd(f.equity)}")
+            if rep.financial:
+                L.append(f"Assets {usd(f.assets)}, liabilities {usd(f.liabilities)}, equity {usd(f.equity)}")
+                L.append("(Lender / insurer / REIT: debt and free cash flow aren't comparable, so they're left out)")
+            else:
+                L.append(f"Operating cash flow {usd(f.ocf)}, free cash flow {usd(f.fcf)}")
+                L.append(f"Cash {usd(f.cash)} vs debt {usd(f.debt)}; equity {usd(f.equity)}")
             extra = []
             if f.q_rev_yoy is not None:
                 extra.append(f"latest quarter revenue {pct(f.q_rev_yoy)} YoY")

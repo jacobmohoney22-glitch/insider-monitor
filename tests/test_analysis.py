@@ -410,3 +410,37 @@ def test_manual_ticker_report_has_no_buyer_section_noise():
 def test_config_from_env():
     c = AnalysisConfig.from_env({"SEC_NAME": "J", "SEC_EMAIL": "j@x.com", "ACCOUNT_SIZE": "50000", "MAX_LOSS_PCT": "10", "ATR_STOP_MULT": ""})
     assert (c.account_size, c.max_loss_pct, c.atr_stop_mult, c.user_agent) == (50000.0, 10.0, 2.0, "J (j@x.com)")
+
+
+def test_price_damage_now_counts_toward_risk():
+    """A stock down ~40% from its high and ~38% on the year must not read as Low risk (the STWD case)."""
+    f = extract_fundamentals(make_facts())
+    f.share_growth = 0.09
+    s = stock(price=11.39, hi52=18.66, sma50=12.5, sma200=14.0, ret_1y=-0.38, max_dd_1y=-0.42, from_low=0.06,
+              from_high=11.39 / 18.66 - 1)
+    r = assess(f, s, [], HistoryStats(), 4.1e9)
+    text = " | ".join(t for _, t in r.flags)
+    assert "below its 52-week high" in text and "over the past year" in text
+    assert r.band in ("Moderate", "Elevated") and r.score >= 25
+
+
+def test_financial_companies_skip_debt_and_cash_flow_flags():
+    f = extract_fundamentals(make_facts())
+    f.ocf, f.net_income, f.cash, f.debt, f.equity = -500e6, 100e6, 50e6, 9000e6, 1000e6
+    normal = " | ".join(t for _, t in assess(f, stock(), [], HistoryStats(), 5e9).flags)
+    fin = " | ".join(t for _, t in assess(f, stock(), [], HistoryStats(), 5e9, financial=True).flags)
+    assert "Heavy debt" in normal and "cash flow is negative" in normal
+    assert "Heavy debt" not in fin and "cash flow is negative" not in fin
+
+
+def test_report_marks_lenders_and_reits_as_financial():
+    from stock_analysis.report import analyze, format_report
+    for sic, expect in (("6798", True), ("3571", False)):
+        src = FakeSources(subs=make_subs(sic=sic))
+        rep = analyze(src, Signal(ticker="ACME", issuer_name="Acme Corp", cik="1"), AnalysisConfig(), TODAY)
+        assert rep.financial is expect
+        text = format_report(rep, "TEST")
+        assert ("aren't comparable" in text) is expect
+        assert ("Operating cash flow" in text) is not expect
+        if expect:
+            assert "EV/Revenue" not in text

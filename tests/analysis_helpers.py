@@ -54,12 +54,12 @@ def make_facts(name="Acme Corp"):
     return {"entityName": name, "facts": {"us-gaap": us, "dei": dei}}
 
 
-def make_subs(name="Acme Corp", eight_ks=(), other_forms=(), form4=()):
+def make_subs(name="Acme Corp", eight_ks=(), other_forms=(), form4=(), sic="3571"):
     """eight_ks: (date, 'items,csv'); other_forms: (date, form); form4: (date, accession)."""
     rows = [(d, "8-K", it, f"0001-26-9{i:05d}", "x.htm") for i, (d, it) in enumerate(eight_ks)]
     rows += [(d, f, "", f"0001-26-8{i:05d}", "x.htm") for i, (d, f) in enumerate(other_forms)]
     rows += [(d, "4", "", acc, "xslF345X05/form4.xml") for d, acc in form4]
-    return {"name": name, "filings": {"recent": {
+    return {"name": name, "sic": sic, "filings": {"recent": {
         "filingDate": [r[0] for r in rows], "form": [r[1] for r in rows], "items": [r[2] for r in rows],
         "accessionNumber": [r[3] for r in rows], "primaryDocument": [r[4] for r in rows]}}}
 
