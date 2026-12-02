@@ -64,3 +64,31 @@ python -m insider_monitor --dry-run
   Do a dry run first and check the log.
 * Form 4s are filed up to two business days after the trade, so the edge is processing speed.
 * Only common-stock open-market purchases are counted (no options, grants or sales).
+
+## Stock analysis (optional follow-up to each alert)
+
+After an insider alert is sent, the bot can send a second message: `📊 INSIDER ANALYSIS · TICKER`.
+It uses **free data only**: SEC EDGAR (filings, financials, Form 4 history) and free price feeds
+(Stooq, with Yahoo as a fallback). It ships **switched off**.
+
+What the report contains
+1. **The buy**: who bought, role, dollars, price, share of their holdings, first buy in 12 months or not,
+   open-market buys vs company grants, the company's insider buying/selling over 12 months, and a
+   transparent 0-100 signal-strength score.
+2. **Company**: revenue, profit, cash flow, cash vs debt, dilution, recent 8-K events (deals,
+   acquisitions, officer changes, delisting or "don't rely on prior financials" notices).
+3. **Stock**: price, market cap, 52-week range, returns vs the market, trend, volume, valuation ratios.
+4. **Risk**: a named list of flags (thin trading, leverage, cash burn, dilution, red-flag filings...)
+   and a score. Funds and ETF trusts are detected and skipped.
+5. **Levels**: a stop-loss and take-profit ladder computed from volatility (ATR) and recent support,
+   plus a risk-budget multiplier. These are mechanical risk-management levels, **not forecasts or advice**.
+
+Turn it on: repository variable `ANALYSIS_ENABLED` = `true`.
+Optional variables: `ANALYSIS_MAX_PER_RUN` (default 3), `ACCOUNT_SIZE` (enables share counts),
+`RISK_PER_TRADE_PCT` (default 1), `MAX_LOSS_PCT` (default 15), `ATR_STOP_MULT` (default 2).
+
+Try it on any ticker first: Actions > **Analyze a stock** > Run workflow (leave Dry run ticked to
+read the report in the log).
+
+If a data source fails, the report says so ("Data gaps") and carries on; the analysis can never
+delay or block the alerts themselves.

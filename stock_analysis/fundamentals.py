@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+
+REV = ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+       "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet"]
+NET_INCOME = ["NetIncomeLoss", "ProfitLoss"]
+OP_INCOME = ["OperatingIncomeLoss"]
+GROSS = ["GrossProfit"]
+OCF = ["NetCashProvidedByUsedInOperatingActivities"]
+CAPEX = ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"]
+CASH = ["CashAndCashEquivalentsAtCarryingValue", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"]
+ASSETS, LIAB = ["Assets"], ["Liabilities"]
+EQUITY = ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]
+DEBT_NC = ["LongTermDebtNoncurrent", "LongTermDebt", "LongTermDebtAndCapitalLeaseObligations"]
+DEBT_CUR = ["LongTermDebtCurrent", "DebtCurrent"]
+WASO = ["WeightedAverageNumberOfSharesOutstandingBasic", "WeightedAverageNumberOfDilutedSharesOutstanding"]
+
+
+def _entries(facts: dict, tag: str, unit: str, taxonomy: str = "us-gaap") -> list[dict]:
+    return (((facts.get("facts") or {}).get(taxonomy) or {}).get(tag) or {}).get("units", {}).get(unit, []) or []
+
+
+def _days(a: str, b: str) -> int:
+    return (date.fromisoformat(b) - date.fromisoformat(a)).days
+
+
+def annual(facts: dict, tags: list[str], unit: str = "USD") -> list[dict]:
+    """Fiscal-year values from 10-Ks, newest first. Companies switch tags, so take the tag
+    whose newest year is most recent."""
+    best: list[dict] = []
+    for tag in tags:
+        by_end: dict[str, dict] = {}
+        for e in _entries(facts, tag, unit):
+            if e.get("fp") != "FY" or not str(e.get("form", "")).startswith("10-K") or "start" not in e:
+                continue
+            if not 340 <= _days(e["start"], e["end"]) <= 390:
+                continue
+            cur = by_end.get(e["end"])
+            if cur is None or e.get("filed", "") > cur.get("filed", ""):
+                by_end[e["end"]] = e
+        series = sorted(by_end.values(), key=lambda e: e["end"], reverse=True)
+        if series and (not best or series[0]["end"] > best[0]["end"]):
+            best = series
+    return best
+
+
+def instant(facts: dict, tags: list[str], unit: str = "USD") -> dict | None:
+    """Most recent balance-sheet value (from a 10-K or 10-Q)."""
+    best = None
+    for tag in tags:
+        cand = [e for e in _entries(facts, tag, unit)
+                if "start" not in e and str(e.get("form", "")).startswith(("10-K", "10-Q"))]
+        if not cand:
+            continue
+        end = max(e["end"] for e in cand)
+        e = max((x for x in cand if x["end"] == end), key=lambda x: x.get("filed", ""))
+        if best is None or e["end"] > best["end"]:
+            best = e
+    return best
+
+
+def quarter_yoy(facts: dict, tags: list[str]) -> tuple[str, float] | None:
+    """Latest standalone-quarter revenue vs the same quarter a year earlier."""
+    for tag in tags:
+        by_end: dict[str, dict] = {}
+        for e in _entries(facts, tag, "USD"):
+            if "start" in e and str(e.get("form", "")).startswith("10-Q") and 80 <= _days(e["start"], e["end"]) <= 100:
+                cur = by_end.get(e["end"])
+                if cur is None or e.get("filed", "") > cur.get("filed", ""):
+                    by_end[e["end"]] = e
+        if not by_end:
+            continue
+        latest = by_end[max(by_end)]
+        for end, e in by_end.items():
+            if abs(_days(end, latest["end"]) - 365) <= 20 and e["val"] > 0:
+                return latest["end"], latest["val"] / e["val"] - 1
+    return None
+
+
+def _shares(facts: dict) -> tuple[float, str] | None:
+    es = _entries(facts, "EntityCommonStockSharesOutstanding", "shares", "dei")
+    if es:
+        e = max(es, key=lambda x: (x["end"], x.get("filed", "")))
+        return float(e["val"]), e["end"]
+    e = instant(facts, ["CommonStockSharesOutstanding"], "shares")
+    return (float(e["val"]), e["end"]) if e else None
+
+
+@dataclass
+class Fundamentals:
+    entity: str = ""
+    fy_end: str | None = None
+    revenue: float | None = None
+    revenue_prev: float | None = None
+    net_income: float | None = None
+    net_income_prev: float | None = None
+    op_income: float | None = None
+    gross_profit: float | None = None
+    ocf: float | None = None
+    capex: float | None = None
+    cash: float | None = None
+    debt: float | None = None
+    assets: float | None = None
+    liabilities: float | None = None
+    equity: float | None = None
+    bs_date: str | None = None
+    shares: float | None = None
+    shares_date: str | None = None
+    share_growth: float | None = None
+    q_end: str | None = None
+    q_rev_yoy: float | None = None
+
+    @property
+    def rev_growth(self):
+        return self.revenue / self.revenue_prev - 1 if self.revenue and self.revenue_prev and self.revenue_prev > 0 else None
+
+    @property
+    def net_margin(self):
+        return self.net_income / self.revenue if self.revenue and self.net_income is not None else None
+
+    @property
+    def op_margin(self):
+        return self.op_income / self.revenue if self.revenue and self.op_income is not None else None
+
+    @property
+    def fcf(self):
+        return self.ocf - abs(self.capex) if self.ocf is not None and self.capex is not None else None
+
+    @property
+    def debt_to_equity(self):
+        return self.debt / self.equity if self.debt is not None and self.equity and self.equity > 0 else None
+
+    @property
+    def net_debt(self):
+        return self.debt - (self.cash or 0.0) if self.debt is not None else None
+
+
+def extract_fundamentals(facts: dict | None) -> Fundamentals | None:
+    if not facts:
+        return None
+    f = Fundamentals(entity=facts.get("entityName", ""))
+    val = lambda s, i=0: float(s[i]["val"]) if len(s) > i else None
+    rev, ni = annual(facts, REV), annual(facts, NET_INCOME)
+    f.revenue, f.revenue_prev, f.net_income, f.net_income_prev = val(rev), val(rev, 1), val(ni), val(ni, 1)
+    f.fy_end = (rev or ni or [{}])[0].get("end")
+    for attr, tags in (("op_income", OP_INCOME), ("gross_profit", GROSS), ("ocf", OCF), ("capex", CAPEX)):
+        f.__dict__[attr] = val(annual(facts, tags))
+    for attr, tags in (("cash", CASH), ("assets", ASSETS), ("liabilities", LIAB), ("equity", EQUITY)):
+        e = instant(facts, tags)
+        f.__dict__[attr] = float(e["val"]) if e else None
+        if e and attr == "assets":
+            f.bs_date = e["end"]
+    nc, cur = instant(facts, DEBT_NC), instant(facts, DEBT_CUR)
+    if nc or cur:
+        f.debt = float(nc["val"] if nc else 0) + float(cur["val"] if cur else 0)
+    sh = _shares(facts)
+    if sh:
+        f.shares, f.shares_date = sh
+    w = annual(facts, WASO, "shares")
+    if len(w) > 1 and w[1]["val"] > 0:
+        f.share_growth = w[0]["val"] / w[1]["val"] - 1
+    q = quarter_yoy(facts, REV)
+    if q:
+        f.q_end, f.q_rev_yoy = q
+    if f.revenue is None and f.assets is None and f.net_income is None:
+        return None
+    return f

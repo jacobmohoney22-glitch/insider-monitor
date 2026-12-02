@@ -9,17 +9,19 @@ from .config import Config
 from .form4 import parse_form4
 from .notify import format_cluster, format_large
 from .state import State
+from . import analysis_hook
 
 PAGE_SIZE = 100
 
 
 def run_once(cfg: Config, client, notifier, now: datetime | None = None,
-             persist: bool = True) -> dict:
+             persist: bool = True, analyzer=None) -> dict:
     now = now or datetime.now(timezone.utc)
     state = State.load(cfg.state_path)
     first_run = state.is_new
     summary = {"first_run": first_run, "new_filings": 0, "new_purchases": 0,
-               "cluster_alerts": 0, "large_alerts": 0, "fetch_errors": 0, "feed_error": None}
+               "cluster_alerts": 0, "large_alerts": 0, "fetch_errors": 0, "feed_error": None,
+               "analyses_sent": 0}
 
     # 1. collect filings we haven't processed (feed is newest-first)
     fresh, queued, pages_ok = [], set(), 0
@@ -77,12 +79,13 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
     # 3. alerts
     purchases = state.all_purchases()
     today = now.date()
-    pending = [(f"cluster:{c.key}", format_cluster(c), "cluster_alerts")
+    pending = [(f"cluster:{c.key}", format_cluster(c), "cluster_alerts", "cluster", c)
                for c in find_clusters(purchases, cfg, today)]
-    pending += [(f"single:{p.uid}", format_large(p), "large_alerts")
+    pending += [(f"single:{p.uid}", format_large(p), "large_alerts", "large", p)
                 for p in find_large_buys(purchases, cfg, today)]
 
-    for key, text, counter in pending:
+    delivered = []                               # alerts actually sent this run
+    for key, text, counter, kind, obj in pending:
         if key in state.alerted:
             continue
         if first_run:
@@ -90,6 +93,7 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
         elif notifier.send(text):
             state.mark_alerted(key, now)       # only after a successful send
             summary[counter] += 1
+            delivered.append((kind, obj))
 
     if first_run:
         state.started = now.isoformat()
@@ -100,4 +104,12 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
     state.prune(now, cfg.window_days)
     if persist:
         state.save(cfg.state_path)
+
+    # 5. optional follow-up analysis. Runs AFTER the alerts are sent and the state is saved, and
+    # can never affect them: any failure here is logged and ignored.
+    if delivered and cfg.analysis_enabled and not first_run:
+        try:
+            summary["analyses_sent"] = analysis_hook.run_analysis(cfg, notifier, delivered, now, analyzer)
+        except Exception as e:
+            print(f"analysis step failed: {type(e).__name__}: {e}")
     return summary

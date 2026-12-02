@@ -1,0 +1,52 @@
+name: Analyze a stock
+
+# Manual tool: type any ticker and get the full report (company, stock, risk, levels).
+# Use "Dry run" to read the report in the run log instead of Telegram.
+on:
+  workflow_dispatch:
+    inputs:
+      ticker:
+        description: 'Ticker symbol, e.g. FUN'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run: print the report in the log, send nothing'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TICKER: ${{ github.event.inputs.ticker }}
+      SEC_NAME: ${{ secrets.SEC_NAME }}
+      SEC_EMAIL: ${{ secrets.SEC_EMAIL }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      ACCOUNT_SIZE: ${{ vars.ACCOUNT_SIZE }}
+      RISK_PER_TRADE_PCT: ${{ vars.RISK_PER_TRADE_PCT }}
+      MAX_LOSS_PCT: ${{ vars.MAX_LOSS_PCT }}
+      ATR_STOP_MULT: ${{ vars.ATR_STOP_MULT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Check the ticker
+        run: |
+          # the ticker comes from a form field: validate it before it goes anywhere near a command
+          if ! [[ "$TICKER" =~ ^[A-Za-z][A-Za-z0-9.-]{0,9}$ ]]; then
+            echo "That doesn't look like a ticker: $TICKER"; exit 1
+          fi
+
+      - name: Analyze
+        run: python -m stock_analysis "$TICKER" ${{ github.event.inputs.dry_run == 'true' && '--dry-run' || '' }}

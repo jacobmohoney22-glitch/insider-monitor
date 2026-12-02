@@ -23,6 +23,9 @@ class Config:
     max_pages: int = 3               # feed pages (100 filings each) per run
     max_filings_per_run: int = 200
     feed_alert_after: int = 12       # consecutive SEC-feed failures before ONE warning message
+    # follow-up stock analysis after each alert (ships OFF; turn on with ANALYSIS_ENABLED=true)
+    analysis_enabled: bool = False
+    analysis_max_per_run: int = 3    # at most this many companies analysed per run
     # delivery / storage
     telegram_token: str = ""
     telegram_chat_id: str = ""
@@ -43,6 +46,8 @@ class Config:
             max_pages=int(g("MAX_PAGES", 3)),
             max_filings_per_run=int(g("MAX_FILINGS_PER_RUN", 200)),
             feed_alert_after=int(g("FEED_ALERT_AFTER", 12)),
+            analysis_enabled=g("ANALYSIS_ENABLED", "false").lower() in ("1", "true", "yes", "on"),
+            analysis_max_per_run=int(g("ANALYSIS_MAX_PER_RUN", 3)),
             telegram_token=g("TELEGRAM_BOT_TOKEN", ""),
             telegram_chat_id=g("TELEGRAM_CHAT_ID", ""),
             state_path=g("STATE_PATH", "state/state.json"),
