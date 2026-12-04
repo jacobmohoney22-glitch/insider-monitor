@@ -79,6 +79,13 @@ class StockStats:
     avg_dollar_vol: float
     max_dd_1y: float
     low20: float
+    big_move: float = 0.0               # largest one-day close-to-close move in the last year
+    big_move_date: str = ""
+    range_from_closes: bool = False     # True when an intraday spike looked like a bad tick and closes were used
+
+    @property
+    def daily_vol(self):
+        return self.vol_ann / sqrt(252) if self.vol_ann is not None else None
 
 
 def compute_stats(bars: list[Bar]) -> StockStats | None:
@@ -88,6 +95,12 @@ def compute_stats(bars: list[Bar]) -> StockStats | None:
     last = bars[-1]
     yr = bars[-252:]
     hi, lo = max(b.high for b in yr), min(b.low for b in yr)
+    hi_c, lo_c = max(b.close for b in yr), min(b.close for b in yr)
+    from_closes = False
+    if hi > 1.25 * hi_c or lo < 0.8 * lo_c:     # an intraday print far outside every close: likely a bad tick
+        hi, lo, from_closes = hi_c, lo_c, True
+    moves = [(abs(b.close / a.close - 1), b.date) for a, b in zip(yr, yr[1:]) if a.close > 0]
+    big, big_date = max(moves, default=(0.0, ""))
     dv = [b.close * b.volume for b in bars[-30:]]
     return StockStats(
         price=last.close, price_date=last.date,
@@ -96,4 +109,4 @@ def compute_stats(bars: list[Bar]) -> StockStats | None:
         sma20=sma(closes, 20), sma50=sma(closes, 50), sma200=sma(closes, 200),
         rsi14=rsi(closes), atr14=atr(bars), vol_ann=annual_vol(closes),
         avg_dollar_vol=sum(dv) / len(dv), max_dd_1y=max_drawdown([b.close for b in yr]),
-        low20=min(b.low for b in bars[-20:]))
+        low20=min(b.low for b in bars[-20:]), big_move=big, big_move_date=big_date, range_from_closes=from_closes)

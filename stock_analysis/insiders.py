@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -26,7 +27,14 @@ def _num(s: str):
         return None
 
 
-def parse_form4_full(xml_bytes: bytes, accession: str = "") -> list[InsiderTrade]:
+def _line_key(el) -> tuple[str, str, str]:
+    """One ownership line: (security, direct/indirect, nature such as 'By Trust')."""
+    return (_t(el, "securityTitle/value").lower(),
+            _t(el, "ownershipNature/directOrIndirectOwnership/value").upper() or "D",
+            _t(el, "ownershipNature/natureOfOwnership/value").lower())
+
+
+def parse_form4_full(xml_bytes: bytes, accession: str = "", filing_date: str = "") -> list[InsiderTrade]:
     """Every non-derivative transaction in one Form 4 (buys, sells, grants, exercises, ...)."""
     root = ET.fromstring(xml_bytes)
     _strip_ns(root)
@@ -41,45 +49,66 @@ def parse_form4_full(xml_bytes: bytes, accession: str = "") -> list[InsiderTrade
     role = (_t(rel, "officerTitle") or "Officer") if is_off else ("Director" if is_dir else ("10% owner" if is_ten else "Insider"))
     name, cik = _t(o, "reportingOwnerId/rptOwnerName"), _t(o, "reportingOwnerId/rptOwnerCik")
     plan = _t(root, "aff10b5One") in ("1", "true")
+    # shares held after this filing, per ownership line (direct, each trust/LLC/spouse line, ...)
+    # (rows are not always in date order, so each line keeps the row with the latest transaction date;
+    #  holding-only rows have no date and are used only for lines without any transaction)
+    latest: dict[tuple, tuple[str, int, float]] = {}
+    for i, el in enumerate(root.findall("nonDerivativeTable/nonDerivativeTransaction")):
+        post = _num(_t(el, "postTransactionAmounts/sharesOwnedFollowingTransaction/value"))
+        if post is not None:
+            k, cand = _line_key(el), (_t(el, "transactionDate/value")[:10], i, post)
+            if k not in latest or cand[:2] > latest[k][:2]:
+                latest[k] = cand
+    lines: dict[tuple, float] = {k: v[2] for k, v in latest.items()}
+    for el in root.findall("nonDerivativeTable/nonDerivativeHolding"):
+        post = _num(_t(el, "postTransactionAmounts/sharesOwnedFollowingTransaction/value"))
+        if post is not None:
+            lines.setdefault(_line_key(el), post)
     out = []
     for tx in root.findall("nonDerivativeTable/nonDerivativeTransaction"):
         shares = _num(_t(tx, "transactionAmounts/transactionShares/value"))
         d = _t(tx, "transactionDate/value")[:10]
         if not shares or not d:
             continue
+        title = _line_key(tx)[0]
+        same_security = [v for k, v in lines.items() if k[0] == title]
         out.append(InsiderTrade(
             owner=name, owner_cik=cik, role=role, is_officer=is_off, is_director=is_dir, is_ten_pct=is_ten,
             code=_t(tx, "transactionCoding/transactionCode"), date=d, shares=shares,
             price=_num(_t(tx, "transactionAmounts/transactionPricePerShare/value")),
             acquired=_t(tx, "transactionAmounts/transactionAcquiredDisposedCode/value") != "D",
             post_shares=_num(_t(tx, "postTransactionAmounts/sharesOwnedFollowingTransaction/value")),
-            plan_10b5_1=plan, accession=accession))
+            plan_10b5_1=plan, accession=accession,
+            holdings_after=sum(same_security) if same_security else None, filing_date=filing_date))
     return out
 
 
 def fetch_history(src, cik: str, subs: dict, today: date, months: int = 12, cap: int = 120):
-    """Read the company's recent Form 4s. Returns (trades, filings_listed, filings_failed)."""
+    """Read the company's recent Form 4s.
+    Returns (trades, filings_listed, filings_failed, covered_from). covered_from is the oldest filing
+    date actually read when the cap cut the history short, else None (the full period was covered)."""
     rec = ((subs or {}).get("filings") or {}).get("recent") or {}
     cutoff = (today - timedelta(days=30 * months)).isoformat()
-    rows = sorted(((d, a, p) for d, a, f, p in zip(rec.get("filingDate", []), rec.get("accessionNumber", []),
-                                                    rec.get("form", []), rec.get("primaryDocument", []))
-                   if f in ("4", "4/A") and d >= cutoff), reverse=True)[:cap]
-    trades, failed, seen = [], 0, set()
-    for _, acc, doc in rows:
+    every = sorted(((d, a, p) for d, a, f, p in zip(rec.get("filingDate", []), rec.get("accessionNumber", []),
+                                                     rec.get("form", []), rec.get("primaryDocument", []))
+                    if f in ("4", "4/A") and d >= cutoff), reverse=True)
+    rows = every[:cap]
+    covered_from = rows[-1][0] if len(every) > cap else None
+    trades, read, seen = [], 0, set()
+    for d, acc, doc in rows:
         try:
-            parsed = parse_form4_full(src.form4_xml(cik, acc, doc.split("/")[-1]), acc)
+            parsed = parse_form4_full(src.form4_xml(cik, acc, doc.split("/")[-1]), acc, d)
         except DeadlineExceeded:
-            failed += 1
-            break
+            break                                  # out of time: everything not read counts as failed
         except (requests.RequestException, ET.ParseError):
-            failed += 1
             continue
+        read += 1
         for t in parsed:            # a 4/A re-reports the same trade: keep one
             k = (t.owner_cik, t.code, t.date, t.shares, t.price)
             if k not in seen:
                 seen.add(k)
                 trades.append(t)
-    return trades, len(rows), failed
+    return trades, len(rows), len(rows) - read, covered_from
 
 
 @dataclass
@@ -94,14 +123,22 @@ class HistoryStats:
     buy_usd_90d: float = 0.0
     sellers_90d: int = 0
     sell_usd_90d: float = 0.0
+    officer_sell_usd_90d: float = 0.0       # officers' sales outside pre-set (10b5-1) plans
+    covered_from: str | None = None         # set when only part of the period could be read
 
     @property
     def net_usd(self) -> float:
         return self.buy_usd - self.sell_usd
 
+    @property
+    def complete(self) -> bool:
+        """True only if every Form 4 in the look-back period was read."""
+        return self.filings > 0 and self.failed == 0 and self.covered_from is None
 
-def summarize(trades: list[InsiderTrade], today: date, filings: int = 0, failed: int = 0) -> HistoryStats:
-    h = HistoryStats(filings=filings, failed=failed)
+
+def summarize(trades: list[InsiderTrade], today: date, filings: int = 0, failed: int = 0,
+              covered_from: str | None = None) -> HistoryStats:
+    h = HistoryStats(filings=filings, failed=failed, covered_from=covered_from)
     c90 = (today - timedelta(days=90)).isoformat()
     b90, s90 = set(), set()
     for t in trades:
@@ -115,6 +152,8 @@ def summarize(trades: list[InsiderTrade], today: date, filings: int = 0, failed:
             if t.date >= c90:
                 h.sell_usd_90d += t.usd
                 s90.add(t.owner_cik)
+                if t.is_officer and not t.plan_10b5_1:
+                    h.officer_sell_usd_90d += t.usd
     h.buyers_90d, h.sellers_90d = len(b90), len(s90)
     return h
 
@@ -137,10 +176,11 @@ def buyer_contexts(signal: Signal, trades: list[InsiderTrade]) -> list[BuyerCont
     for b in signal.buyers:
         own = [t for t in trades if (b.cik and t.owner_cik == b.cik) or t.owner.lower() == b.name.lower()]
         window = [t for t in own if t.code == "P" and t.date >= signal.first_date]
-        after = max((t for t in window if t.post_shares is not None), key=lambda t: (t.date, t.post_shares), default=None)
+        held = lambda t: t.holdings_after if t.holdings_after is not None else t.post_shares
+        after = max((t for t in window if held(t) is not None), key=lambda t: (t.date, held(t)), default=None)
         pct, new_pos = None, False
         if after is not None:
-            before = after.post_shares - b.shares
+            before = held(after) - b.shares          # all lines (direct + trusts/LLCs), not just one
             if before > 0:
                 pct = b.shares / before
             else:
@@ -155,11 +195,19 @@ def buyer_contexts(signal: Signal, trades: list[InsiderTrade]) -> list[BuyerCont
     return out
 
 
-TOP_ROLES = ("chief executive", "ceo", "chief financial", "cfo", "president", "chair", "chief operating", "coo")
+# "President" and "Chair" count only when not part of "Vice President" / "Vice Chair"
+TOP_ROLE = re.compile(r"\b(ceo|cfo|coo|chief executive|chief financial|chief operating"
+                      r"|(?<!vice )(?<!vice-)chair\w*|(?<!vice )(?<!vice-)president)\b", re.I)
+OTHER_ROLE = re.compile(r"\b(director|officer|chief|vice|vp|svp|evp|treasurer|secretary|controller)\b", re.I)
 
 
-def score_signal(signal: Signal, ctxs: list[BuyerContext], hist: HistoryStats | None):
-    """How strong is the insider signal? Transparent additive score, 0-100."""
+def is_top_role(role: str) -> bool:
+    return bool(TOP_ROLE.search(role or ""))
+
+
+def score_signal(signal: Signal, ctxs: list[BuyerContext], hist: HistoryStats | None, events=()):
+    """How strong is the insider signal? Transparent additive score, 0-100.
+    Missing data never adds points: checks that need the Form 4 history are skipped when it is incomplete."""
     pts, why = 0, []
 
     def add(p, text):
@@ -177,10 +225,9 @@ def score_signal(signal: Signal, ctxs: list[BuyerContext], hist: HistoryStats | 
         if usd >= floor:
             add(p, f"${usd:,.0f} total (over ${floor:,})")
             break
-    roles = " ".join(b.role.lower() for b in signal.buyers)
-    if any(r in roles for r in TOP_ROLES):
+    if any(is_top_role(b.role) for b in signal.buyers):
         add(20, "a top executive is buying")
-    elif any(x in roles for x in ("director", "officer", "vice", "svp", "evp", "treasurer", "secretary")):
+    elif any(OTHER_ROLE.search(b.role or "") for b in signal.buyers):
         add(10, "an officer or director is buying")
     elif signal.buyers:
         add(4, "buyer is an outside holder (e.g. 10% owner)")
@@ -189,13 +236,33 @@ def score_signal(signal: Signal, ctxs: list[BuyerContext], hist: HistoryStats | 
         add(15, f"one buyer added {best:.0%} to their holdings")
     elif best is not None and best >= 0.10:
         add(10, f"one buyer added {best:.0%} to their holdings")
-    if ctxs and any(c.prior_buys == 0 for c in ctxs):
+    complete = bool(hist and hist.complete)
+    if complete and ctxs and any(c.prior_buys == 0 for c in ctxs):
         add(10, "first open-market buy in the look-back period for at least one buyer")
-    if hist and hist.sell_usd_90d > 2 * max(hist.buy_usd_90d, 1.0) and hist.sell_usd_90d > 100_000:
-        add(-15, "insiders sold far more than they bought in the last 90 days")
+    elif not complete:
+        why.append("note: Form 4 history incomplete, so the first-buy and selling checks were skipped")
+    if complete and hist.officer_sell_usd_90d > 2 * max(hist.buy_usd_90d, 1.0) and hist.officer_sell_usd_90d > 250_000:
+        add(-5, "officers sold far more than insiders bought in the last 90 days (outside pre-set plans)")
     if any(c.plan_10b5_1 for c in ctxs):
         add(-5, "a buy is flagged as part of a pre-set trading plan")
+    if _near_offering(signal, events):
+        add(-10, "a company stock offering was filed within a week of the buy: insiders may have bought "
+                 "in the offering rather than on the open market")
     return max(0, min(100, pts)), why
+
+
+def _near_offering(signal: Signal, events, days: int = 7) -> bool:
+    buy_dates = [b.date for b in signal.buyers if b.date]
+    for e in events or ():
+        if not getattr(e, "is_offering", False):
+            continue
+        for d in buy_dates:
+            try:
+                if abs((date.fromisoformat(e.date) - date.fromisoformat(d)).days) <= days:
+                    return True
+            except ValueError:
+                continue
+    return False
 
 
 def conviction_band(score: int) -> str:

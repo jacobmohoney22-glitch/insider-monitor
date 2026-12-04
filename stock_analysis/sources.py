@@ -37,5 +37,13 @@ class Sources:
         r.raise_for_status()
         return r.content
 
+    def filing_text(self, cik: str, accession: str, filename: str, max_bytes: int = 25_000_000) -> str:
+        """Text of one filing document (used for the going-concern check)."""
+        url = (f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/"
+               f"{accession.replace('-', '')}/{filename}")
+        r = self.http.get(url)
+        r.raise_for_status()
+        return r.content[:max_bytes].decode("utf-8", errors="replace")
+
     def prices(self, symbol: str):
         return fetch_prices(self.http, symbol)

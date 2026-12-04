@@ -14,10 +14,11 @@ class AnalysisConfig:
     sec_name: str = ""
     sec_email: str = ""
     # stop-loss / take-profit rules (mechanical risk management, not predictions)
-    atr_stop_mult: float = 2.0       # stop = price - this x ATR(14) ...
-    min_atr_mult: float = 1.0        # ... but never closer than this (avoid noise stops)
-    max_loss_pct: float = 15.0       # ... and never farther than this % below price
-    tp_multiples: tuple = (1.5, 3.0) # take-profit levels as multiples of the risk (R)
+    atr_stop_mult: float = 2.5       # stop = price - this x ATR(14), always (outside normal daily swings)
+    max_loss_pct: float = 15.0       # if that stop is farther than this % below price: warn "too volatile"
+    tp_multiples: tuple = (1.5, 3.0) # reference levels as multiples of the risk (R), not predictions
+    hold_days: int = 182             # time limit: review / exit after about 6 months (insider-buy studies use months)
+    size_by_score: bool = False      # scale position size by signal and risk band (off until a backtest supports it)
     # optional position sizing; 0 = just report levels in R terms
     account_size: float = 0.0
     risk_per_trade_pct: float = 1.0
@@ -33,7 +34,7 @@ class AnalysisConfig:
         s = lambda k: (env.get(k) or "").strip()
         return cls(
             sec_name=s("SEC_NAME"), sec_email=s("SEC_EMAIL"),
-            atr_stop_mult=_num(env, "ATR_STOP_MULT", 2.0),
+            atr_stop_mult=_num(env, "ATR_STOP_MULT", 2.5),
             max_loss_pct=_num(env, "MAX_LOSS_PCT", 15.0),
             account_size=_num(env, "ACCOUNT_SIZE", 0.0),
             risk_per_trade_pct=_num(env, "RISK_PER_TRADE_PCT", 1.0),

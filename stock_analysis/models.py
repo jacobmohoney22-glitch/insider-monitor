@@ -62,6 +62,8 @@ class InsiderTrade:
     post_shares: float | None
     plan_10b5_1: bool
     accession: str
+    holdings_after: float | None = None   # all ownership lines (direct + trusts/LLCs) of this security, after the filing
+    filing_date: str = ""
 
     @property
     def usd(self) -> float:

@@ -54,9 +54,12 @@ def make_facts(name="Acme Corp"):
     return {"entityName": name, "facts": {"us-gaap": us, "dei": dei}}
 
 
-def make_subs(name="Acme Corp", eight_ks=(), other_forms=(), form4=(), sic="3571"):
-    """eight_ks: (date, 'items,csv'); other_forms: (date, form); form4: (date, accession)."""
+def make_subs(name="Acme Corp", eight_ks=(), other_forms=(), form4=(), sic="3571",
+              reports=(("2026-11-01", "10-Q"),)):
+    """eight_ks: (date, 'items,csv'); other_forms: (date, form); form4: (date, accession);
+    reports: (date, '10-K' | '10-Q'), read by the going-concern check."""
     rows = [(d, "8-K", it, f"0001-26-9{i:05d}", "x.htm") for i, (d, it) in enumerate(eight_ks)]
+    rows += [(d, f, "", f"0001-26-7{i:05d}", "report.htm") for i, (d, f) in enumerate(reports)]
     rows += [(d, f, "", f"0001-26-8{i:05d}", "x.htm") for i, (d, f) in enumerate(other_forms)]
     rows += [(d, "4", "", acc, "xslF345X05/form4.xml") for d, acc in form4]
     return {"name": name, "sic": sic, "filings": {"recent": {
@@ -113,12 +116,14 @@ class FakeHttp:
 
 
 class FakeSources:
-    def __init__(self, subs=None, facts="default", bars="default", spy="default", form4=None, cik="123", fail=()):
+    def __init__(self, subs=None, facts="default", bars="default", spy="default", form4=None, cik="123", fail=(),
+                 report_text="<p>The Company had a good year.</p>"):
         self.subs = subs if subs is not None else make_subs()
         self.facts = make_facts() if facts == "default" else facts
         self.bars = make_bars() if bars == "default" else bars
         self.spy = make_bars(seed=9, step=0.05) if spy == "default" else spy
         self.form4, self.cik, self.fail = form4 or {}, cik, set(fail)
+        self.report_text = report_text
 
     def _maybe(self, what):
         if what in self.fail:
@@ -141,6 +146,10 @@ class FakeSources:
         if acc not in self.form4:
             raise requests.ConnectionError("missing " + acc)
         return self.form4[acc]
+
+    def filing_text(self, cik, acc, fname):
+        self._maybe("report")
+        return self.report_text
 
     def prices(self, sym):
         self._maybe("prices")

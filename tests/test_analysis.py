@@ -1,4 +1,5 @@
 from datetime import date
+from math import floor
 
 import pytest
 import requests
@@ -187,11 +188,11 @@ def test_fetch_history_cutoff_cap_dedupe_and_failures():
     subs = make_subs(form4=form4)
     docs = {a: form4_xml() for a in ("A-1", "A-2", "A-3", "A-OLD")}          # A-1 and A-2 report the identical trade
     src = FakeSources(subs=subs, form4=docs)
-    trades, listed, failed = fetch_history(src, "123", subs, TODAY, months=12, cap=120)
-    assert listed == 4 and failed == 1                                      # A-OLD is outside 12 months
+    trades, listed, failed, covered = fetch_history(src, "123", subs, TODAY, months=12, cap=120)
+    assert listed == 4 and failed == 1 and covered is None                  # A-OLD is outside 12 months
     assert len(trades) == 1                                                  # identical trades collapse
-    _, listed2, _ = fetch_history(src, "123", subs, TODAY, cap=2)
-    assert listed2 == 2
+    _, listed2, _, covered2 = fetch_history(src, "123", subs, TODAY, cap=2)
+    assert listed2 == 2 and covered2 == "2026-11-04"                         # the cap cut the history: say how far back it goes
 
 
 def test_fetch_history_stops_when_time_budget_is_gone():
@@ -206,8 +207,8 @@ def test_fetch_history_stops_when_time_budget_is_gone():
                 raise DeadlineExceeded("budget")
             return form4_xml()
     src = Slow(subs=subs)
-    _, listed, failed = fetch_history(src, "123", subs, TODAY)
-    assert src.n == 2 and failed == 1                                       # stopped, didn't keep hammering
+    _, listed, failed, _ = fetch_history(src, "123", subs, TODAY)
+    assert src.n == 2 and failed == 2                                       # stopped; both unread filings count as not read
 
 
 def tr(owner="Jane", cik="1", code="P", d="2026-11-03", shares=1000, price=10.0, post=11000, plan=False, role="CEO", acq=True):
@@ -233,6 +234,9 @@ def test_buyer_context():
 
 
 # ================= signal strength =================
+FULL = HistoryStats(filings=5)                       # every Form 4 in the period was read
+
+
 def ctx(**kw):
     base = dict(name="x", role="CEO", pct_of_holdings=None, new_position=False, prior_buys=1, sells_usd=0.0,
                 bought_shares=0.0, granted_shares=0.0, plan_10b5_1=False)
@@ -250,22 +254,25 @@ def b(name, cik, role, usd):
 
 def test_signal_score_levels():
     big = sig_of(b("a", "1", "Chief Executive Officer", 600_000), b("b", "2", "Director", 400_000), b("c", "3", "CFO", 200_000))
-    score, why = score_signal(big, [ctx(pct_of_holdings=0.30, prior_buys=0)] * 3, None)
+    score, why = score_signal(big, [ctx(pct_of_holdings=0.30, prior_buys=0)] * 3, FULL)
     assert score == 95 and conviction_band(score) == "High"                  # 25+25+20+15+10
+    assert score_signal(big, [ctx(pct_of_holdings=0.30, prior_buys=0)] * 3, None)[0] == 85   # no history: no first-buy bonus
     solo = sig_of(b("a", "1", "Chief Executive Officer", 300_000))
     assert score_signal(solo, [ctx()], None)[0] == 38 and conviction_band(38) == "Low"     # 18 + 20
-    assert score_signal(solo, [ctx(prior_buys=0)], None)[0] == 48                           # + first buy
+    assert score_signal(solo, [ctx(prior_buys=0)], FULL)[0] == 48                           # + first buy
     small = sig_of(b("a", "1", "Director", 30_000))
     assert score_signal(small, [ctx()], None)[0] == 16                                      # 6 + 10
 
 
 def test_signal_penalties_and_bounds():
     solo = sig_of(b("a", "1", "Chief Executive Officer", 300_000))
-    sells = HistoryStats(buy_usd_90d=300_000, sell_usd_90d=2_000_000)
-    assert score_signal(solo, [ctx()], sells)[0] == 38 - 15
+    sells = HistoryStats(filings=5, buy_usd_90d=300_000, sell_usd_90d=2_000_000, officer_sell_usd_90d=2_000_000)
+    assert score_signal(solo, [ctx()], sells)[0] == 38 - 5                                 # officers' non-plan sales
+    plan_sales = HistoryStats(filings=5, buy_usd_90d=300_000, sell_usd_90d=2_000_000)        # all in pre-set plans / non-officers
+    assert score_signal(solo, [ctx()], plan_sales)[0] == 38
     assert score_signal(solo, [ctx(plan_10b5_1=True)], None)[0] == 38 - 5
     tiny = sig_of(b("a", "1", "10% owner", 1_000))
-    assert score_signal(tiny, [ctx()], HistoryStats(sell_usd_90d=5_000_000))[0] == 0       # never below zero
+    assert score_signal(tiny, [ctx()], HistoryStats(filings=3, officer_sell_usd_90d=5_000_000))[0] == 0   # never below zero
 
 
 # ================= risk =================
@@ -293,8 +300,8 @@ def test_risk_flags_fire_for_a_struggling_company():
     ev = recent_events(make_subs(eight_ks=[("2026-10-01", "3.01"), ("2026-10-05", "4.02")]), TODAY)
     r = assess(f, s, ev, HistoryStats(buy_usd_90d=0, sell_usd_90d=900_000), 30e6)
     text = " | ".join(t for _, t in r.flags)
-    for piece in ("Thinly traded", "Very volatile", "Fell 70%", "Downtrend", "52-week low", "Small company",
-                  "months of current burn", "Heavy debt", "dilution", "Red-flag filings", "Insiders sold"):
+    for piece in ("Thinly traded", "Price damage", "fell 70%", "downtrend", "52-week low", "Small company",
+                  "months of current burn", "Heavy debt", "dilution", "Red-flag filings"):
         assert piece in text, piece
     assert r.band == "High" and r.score == min(100, sum(p for p, _ in r.flags))
 
@@ -306,26 +313,31 @@ def acfg(**kw):
 
 def test_levels_atr_stop_and_targets():
     lv = compute_levels(stock(), "Moderate", "Low", acfg())
-    assert lv.stop == pytest.approx(96.0) and "average daily range" in lv.stop_basis       # 100 - 2x2 (support 94.5 is looser)
-    assert lv.stop_pct == pytest.approx(-0.04) and lv.risk_per_share == pytest.approx(4.0)
-    assert [(m, round(p, 2)) for m, p, _ in lv.targets] == [(1.5, 106.0), (3.0, 112.0)]
+    assert lv.stop == pytest.approx(95.0) and "average daily range" in lv.stop_basis       # 100 - 2.5 x 2
+    assert lv.stop_pct == pytest.approx(-0.05) and lv.risk_per_share == pytest.approx(5.0)
+    assert [(m, round(p, 2)) for m, p, _ in lv.targets] == [(1.5, 107.5), (3.0, 115.0)]
+    assert lv.time_exit == "2027-05-14" and not lv.too_volatile                             # price date + 182 days
 
 
-def test_levels_support_minimum_distance_and_loss_cap():
-    tight = compute_levels(stock(low20=99.0), "Moderate", "Low", acfg())                    # support stop 98.5, only 0.75 ATR away
-    assert tight.stop == pytest.approx(98.0) and "minimum" in tight.stop_basis
-    support = compute_levels(stock(price=100, atr_=2.0, low20=97.0), "Moderate", "Low", acfg())
-    assert support.stop == pytest.approx(96.5) and "20-day low" in support.stop_basis      # 97 - 0.5 beats 96
-    wild = compute_levels(stock(atr_=10.0, low20=70.0), "Moderate", "Low", acfg())          # 2xATR would be -20%
-    assert wild.stop == pytest.approx(85.0) and "maximum loss" in wild.stop_basis
+def test_levels_never_tighten_the_stop_for_the_loss_cap_or_a_nearby_low():
+    at_low = compute_levels(stock(low20=99.5), "Moderate", "Low", acfg())                   # price sits at its 20-day low
+    assert at_low.stop == pytest.approx(95.0)                                               # still 2.5 ATR, not 1 ATR
+    wild = compute_levels(stock(atr_=10.0), "Moderate", "Low", acfg(account_size=100_000))  # 2.5 x ATR = -25%
+    assert wild.stop == pytest.approx(75.0) and wild.too_volatile
+    assert "Too volatile for your 15% max-loss setting" in wild.notes[0]
+    capped_like = floor(100_000 * 0.01 / 15.0)                                              # what the old 15% cap would have sized
+    assert wild.shares == 40 and wild.shares < capped_like                                  # wider stop -> SMALLER position
 
 
 def test_levels_sizing_and_multipliers():
     lv = compute_levels(stock(), "High", "Moderate", acfg(account_size=100_000))
-    assert lv.size_mult == 1.25
-    assert lv.shares == 200 and "limited to 20%" in " ".join(lv.notes)                      # 312 shares would be 31% of the account
-    assert compute_levels(stock(), "High", "Elevated", acfg()).size_mult == pytest.approx(0.9375)
-    assert compute_levels(stock(), "Low", "High", acfg()).size_mult == 0.25                  # floor
+    assert lv.size_mult == 1.0 and lv.shares == 200                                          # scores don't change size by default: 1,000 / 5
+    big = compute_levels(stock(), "Moderate", "Low", acfg(account_size=100_000, risk_per_trade_pct=2.0))
+    assert big.shares == 200 and "limited to 20%" in " ".join(big.notes)                     # 400 shares would be 40% of the account
+    on = acfg(account_size=100_000, size_by_score=True)
+    assert compute_levels(stock(), "High", "Moderate", on).size_mult == 1.25
+    assert compute_levels(stock(), "High", "Elevated", on).size_mult == pytest.approx(0.9375)
+    assert compute_levels(stock(), "Low", "High", on).size_mult == 0.25                      # floor
     assert compute_levels(stock(), "Moderate", "Low", acfg()).shares is None                 # no account configured
     assert compute_levels(stock(atr_=None), "Moderate", "Low", acfg()) is None
     note = compute_levels(stock(hi52=105.0), "Moderate", "Low", acfg())
@@ -409,19 +421,20 @@ def test_manual_ticker_report_has_no_buyer_section_noise():
 
 def test_config_from_env():
     c = AnalysisConfig.from_env({"SEC_NAME": "J", "SEC_EMAIL": "j@x.com", "ACCOUNT_SIZE": "50000", "MAX_LOSS_PCT": "10", "ATR_STOP_MULT": ""})
-    assert (c.account_size, c.max_loss_pct, c.atr_stop_mult, c.user_agent) == (50000.0, 10.0, 2.0, "J (j@x.com)")
+    assert (c.account_size, c.max_loss_pct, c.atr_stop_mult, c.user_agent) == (50000.0, 10.0, 2.5, "J (j@x.com)")
 
 
-def test_price_damage_now_counts_toward_risk():
-    """A stock down ~40% from its high and ~38% on the year must not read as Low risk (the STWD case)."""
+def test_price_damage_is_one_capped_flag():
+    """A fall is counted once: 52-week-high distance, 1y return, downtrend, near-low and drawdown share one flag (max 10)."""
     f = extract_fundamentals(make_facts())
     f.share_growth = 0.09
     s = stock(price=11.39, hi52=18.66, sma50=12.5, sma200=14.0, ret_1y=-0.38, max_dd_1y=-0.42, from_low=0.06,
               from_high=11.39 / 18.66 - 1)
     r = assess(f, s, [], HistoryStats(), 4.1e9)
-    text = " | ".join(t for _, t in r.flags)
-    assert "below its 52-week high" in text and "over the past year" in text
-    assert r.band in ("Moderate", "Elevated") and r.score >= 25
+    damage = [(p, t) for p, t in r.flags if t.startswith("Price damage")]
+    assert len(damage) == 1 and damage[0][0] == 10
+    assert "below its 52-week high" in damage[0][1] and "over the past year" in damage[0][1]
+    assert r.score == 14 and r.band == "Low"                                                 # 10 price damage + 4 share growth
 
 
 def test_financial_companies_skip_debt_and_cash_flow_flags():

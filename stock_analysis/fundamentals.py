@@ -13,8 +13,13 @@ CAPEX = ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProduct
 CASH = ["CashAndCashEquivalentsAtCarryingValue", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"]
 ASSETS, LIAB = ["Assets"], ["Liabilities"]
 EQUITY = ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]
-DEBT_NC = ["LongTermDebtNoncurrent", "LongTermDebt", "LongTermDebtAndCapitalLeaseObligations"]
-DEBT_CUR = ["LongTermDebtCurrent", "DebtCurrent"]
+# Debt. "Total" tags already include the current portion, so they are never added to DEBT_CUR.
+DEBT_TOTAL = ["LongTermDebt", "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+              "DebtAndCapitalLeaseObligations", "DebtLongtermAndShorttermCombinedAmount"]
+DEBT_NC = ["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"]
+DEBT_CUR = ["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"]
+SHORT_BORROW = ["ShortTermBorrowings", "CommercialPaper"]
+SHORT_INV = ["ShortTermInvestments", "MarketableSecuritiesCurrent", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"]
 WASO = ["WeightedAverageNumberOfSharesOutstandingBasic", "WeightedAverageNumberOfDilutedSharesOutstanding"]
 
 
@@ -61,6 +66,35 @@ def instant(facts: dict, tags: list[str], unit: str = "USD") -> dict | None:
     return best
 
 
+def instant_at(facts: dict, tags: list[str], end: str, unit: str = "USD") -> float | None:
+    """Value of the first tag that has a balance-sheet figure on exactly this date."""
+    for tag in tags:
+        cand = [e for e in _entries(facts, tag, unit)
+                if "start" not in e and e.get("end") == end and str(e.get("form", "")).startswith(("10-K", "10-Q"))]
+        if cand:
+            return float(max(cand, key=lambda x: x.get("filed", ""))["val"])
+    return None
+
+
+def total_debt(facts: dict, end: str | None) -> float | None:
+    """Borrowings on the latest balance-sheet date. Uses a total tag if there is one,
+    otherwise non-current + current portion; adds short-term borrowings and commercial paper.
+    Only figures dated `end` are used, so stale tags a company stopped using are ignored."""
+    if not end:
+        return None
+    total = instant_at(facts, DEBT_TOTAL, end)
+    if total is None:
+        nc, cur = instant_at(facts, DEBT_NC, end), instant_at(facts, DEBT_CUR, end)
+        if nc is None and cur is None:
+            total = None
+        else:
+            total = (nc or 0.0) + (cur or 0.0)
+    short = [v for v in (instant_at(facts, [t], end) for t in SHORT_BORROW) if v is not None]
+    if total is None and not short:
+        return None
+    return (total or 0.0) + sum(short)
+
+
 def quarter_yoy(facts: dict, tags: list[str]) -> tuple[str, float] | None:
     """Latest standalone-quarter revenue vs the same quarter a year earlier."""
     for tag in tags:
@@ -101,6 +135,7 @@ class Fundamentals:
     ocf: float | None = None
     capex: float | None = None
     cash: float | None = None
+    short_inv: float | None = None          # short-term investments / marketable securities
     debt: float | None = None
     assets: float | None = None
     liabilities: float | None = None
@@ -129,12 +164,21 @@ class Fundamentals:
         return self.ocf - abs(self.capex) if self.ocf is not None and self.capex is not None else None
 
     @property
+    def liquid(self):
+        """Cash plus short-term investments (what a biotech actually has to spend)."""
+        return (self.cash or 0.0) + (self.short_inv or 0.0) if self.cash is not None or self.short_inv is not None else None
+
+    @property
+    def equity_to_assets(self):
+        return self.equity / self.assets if self.equity is not None and self.assets else None
+
+    @property
     def debt_to_equity(self):
         return self.debt / self.equity if self.debt is not None and self.equity and self.equity > 0 else None
 
     @property
     def net_debt(self):
-        return self.debt - (self.cash or 0.0) if self.debt is not None else None
+        return self.debt - (self.liquid or 0.0) if self.debt is not None else None
 
 
 def extract_fundamentals(facts: dict | None) -> Fundamentals | None:
@@ -152,9 +196,13 @@ def extract_fundamentals(facts: dict | None) -> Fundamentals | None:
         f.__dict__[attr] = float(e["val"]) if e else None
         if e and attr == "assets":
             f.bs_date = e["end"]
-    nc, cur = instant(facts, DEBT_NC), instant(facts, DEBT_CUR)
-    if nc or cur:
-        f.debt = float(nc["val"] if nc else 0) + float(cur["val"] if cur else 0)
+    bs_end = f.bs_date or (instant(facts, CASH) or {}).get("end")
+    f.debt = total_debt(facts, bs_end)
+    if f.debt is None:                       # debt not tagged on that date (e.g. only in the 10-K): use its own latest date
+        latest = instant(facts, DEBT_TOTAL + DEBT_NC + DEBT_CUR + SHORT_BORROW)
+        f.debt = total_debt(facts, latest["end"]) if latest else None
+    if bs_end:
+        f.short_inv = instant_at(facts, SHORT_INV, bs_end)
     sh = _shares(facts)
     if sh:
         f.shares, f.shares_date = sh

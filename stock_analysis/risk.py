@@ -11,18 +11,54 @@ from .insiders import HistoryStats
 @dataclass
 class RiskResult:
     score: int
-    band: str
-    flags: list[tuple[int, str]] = field(default_factory=list)      # (points, explanation)
+    band: str                                 # Low / Moderate / Elevated / High, or "Incomplete"
+    flags: list[tuple[int, str]] = field(default_factory=list)      # (points, explanation), biggest first
+    overrides: list[str] = field(default_factory=list)              # events that force the band to High
+    missing: list[str] = field(default_factory=list)                # inputs that could not be read
+
+    @property
+    def incomplete(self) -> bool:
+        return self.band == "Incomplete"
 
 
 def risk_band(score: int) -> str:
     return "Low" if score < 20 else ("Moderate" if score < 40 else ("Elevated" if score < 60 else "High"))
 
 
+def volatility_band(vol_ann: float | None) -> str:
+    """Shown next to the risk score, not added into it (the stop distance already reflects it)."""
+    if vol_ann is None:
+        return "n/a"
+    return "Low" if vol_ann < 0.35 else ("Moderate" if vol_ann < 0.55 else ("High" if vol_ann < 0.80 else "Very high"))
+
+
+def _price_damage(s: StockStats) -> tuple[int, str] | None:
+    """52-week-high distance, 1-year return, downtrend, 52-week low and drawdown all measure
+    'the stock fell'. They are combined into ONE flag, capped at 10 points, so a fall is counted once."""
+    pts, parts = 0, []
+    if s.from_high < -0.50:
+        pts, parts = pts + 6, parts + [f"{abs(s.from_high):.0%} below its 52-week high"]
+    elif s.from_high < -0.35:
+        pts, parts = pts + 4, parts + [f"{abs(s.from_high):.0%} below its 52-week high"]
+    if s.ret_1y is not None and s.ret_1y < -0.30:
+        pts, parts = pts + (3 if s.ret_1y < -0.50 else 2), parts + [f"down {abs(s.ret_1y):.0%} over the past year"]
+    if s.sma50 and s.sma200 and s.price < s.sma200 and s.sma50 < s.sma200:
+        pts, parts = pts + 2, parts + ["in a downtrend (below a falling 200-day average)"]
+    if s.from_low < 0.10:
+        pts, parts = pts + 2, parts + ["within 10% of its 52-week low"]
+    if s.max_dd_1y < -0.40:
+        pts, parts = pts + (2 if s.max_dd_1y < -0.60 else 1), parts + [f"fell {abs(s.max_dd_1y):.0%} peak-to-trough"]
+    if not parts:
+        return None
+    return min(10, pts), "Price damage: " + ", ".join(parts)
+
+
 def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
            hist: HistoryStats | None, market_cap: float | None,
-           financial: bool = False) -> RiskResult:
-    """Rule-based risk flags. Each flag adds points; the score is transparent, not a forecast."""
+           financial: bool = False, missing=()) -> RiskResult:
+    """Rule-based risk flags. Each flag adds points; the score is transparent, not a forecast.
+    Missing inputs make the result 'Incomplete' instead of quietly looking safer.
+    (Insider selling is handled in the signal score, so it is not counted again here.)"""
     flags: list[tuple[int, str]] = []
 
     def flag(p: int, text: str):
@@ -34,54 +70,48 @@ def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
             if dv < floor:
                 flag(p, f"Thinly traded: about ${dv:,.0f} changes hands per day")
                 break
-        if s.vol_ann is not None:
-            if s.vol_ann > 0.80:
-                flag(10, f"Very volatile: {s.vol_ann:.0%} annualised")
-            elif s.vol_ann > 0.55:
-                flag(6, f"Volatile: {s.vol_ann:.0%} annualised")
-        if s.max_dd_1y < -0.60:
-            flag(6, f"Fell {abs(s.max_dd_1y):.0%} peak-to-trough this year")
-        elif s.max_dd_1y < -0.40:
-            flag(3, f"Fell {abs(s.max_dd_1y):.0%} peak-to-trough this year")
-        if s.sma50 and s.sma200 and s.price < s.sma200 and s.sma50 < s.sma200:
-            flag(7, "Downtrend: price and 50-day average are both below the 200-day average")
-        if s.from_low < 0.10:
-            flag(5, "Trading within 10% of its 52-week low")
-        if s.from_high < -0.50:
-            flag(9, f"Price is {abs(s.from_high):.0%} below its 52-week high")
-        elif s.from_high < -0.35:
-            flag(6, f"Price is {abs(s.from_high):.0%} below its 52-week high")
-        if s.ret_1y is not None:
-            if s.ret_1y < -0.50:
-                flag(8, f"Down {abs(s.ret_1y):.0%} over the past year")
-            elif s.ret_1y < -0.30:
-                flag(5, f"Down {abs(s.ret_1y):.0%} over the past year")
+        pd = _price_damage(s)
+        if pd:
+            flag(*pd)
     if market_cap:
         for floor, p in ((50e6, 12), (300e6, 7), (2e9, 2)):
             if market_cap < floor:
                 flag(p, f"Small company: market cap about ${market_cap / 1e6:,.0f}M")
                 break
     if f:
-        if f.ocf is not None and f.ocf < 0 and not financial:   # lenders/insurers: cash flow is not comparable
-            flag(6 if (f.net_income or 0) >= 0 else 10, "Operating cash flow is negative")
-            if f.cash and f.ocf:
-                runway = f.cash / abs(f.ocf)
-                if runway < 1:
-                    flag(12, f"Cash covers only {runway * 12:.0f} months of current burn")
-                elif runway < 2:
-                    flag(6, f"Cash covers about {runway:.1f} years of current burn")
-        elif f.net_income is not None and f.net_income < 0:
-            flag(3, "Reported a net loss")
-        if f.equity is not None and f.equity <= 0 and (f.debt or 0) > 0:
-            flag(8, "Shareholder equity is zero or negative while carrying debt")
-        elif f.debt_to_equity is not None and not financial:
-            if f.debt_to_equity > 3:
-                flag(10, f"Heavy debt: {f.debt_to_equity:.1f}x equity")
-            elif f.debt_to_equity > 1.5:
-                flag(5, f"Notable debt: {f.debt_to_equity:.1f}x equity")
+        if not financial:
+            if f.ocf is not None and f.ocf < 0:
+                flag(6 if (f.net_income or 0) >= 0 else 10, "Operating cash flow is negative")
+                liquid = f.liquid
+                if liquid is not None:
+                    runway = liquid / abs(f.ocf)
+                    if runway < 1:
+                        flag(12, f"Cash and short-term investments cover only {runway * 12:.0f} months of current burn")
+                    elif runway < 2:
+                        flag(6, f"Cash and short-term investments cover about {runway:.1f} years of current burn")
+            elif f.net_income is not None and f.net_income < 0:
+                flag(3, "Reported a net loss")
+            if f.equity is not None and f.equity <= 0 and (f.debt or 0) > 0:
+                flag(8, "Shareholder equity is zero or negative while carrying debt")
+            elif f.debt_to_equity is not None:
+                if f.debt_to_equity > 3:
+                    flag(10, f"Heavy debt: {f.debt_to_equity:.1f}x equity")
+                elif f.debt_to_equity > 1.5:
+                    flag(5, f"Notable debt: {f.debt_to_equity:.1f}x equity")
+        else:
+            # banks, lenders, insurers, REITs: leverage is measured as equity cushion vs total assets
+            if f.net_income is not None and f.net_income < 0:
+                flag(3, "Reported a net loss")
+            eta = f.equity_to_assets
+            if f.equity is not None and f.equity <= 0:
+                flag(10, "Shareholder equity is zero or negative")
+            elif eta is not None and eta < 0.04:
+                flag(10, f"Very thin equity cushion: equity is {eta:.1%} of assets")
+            elif eta is not None and eta < 0.08:
+                flag(5, f"Thin equity cushion: equity is {eta:.1%} of assets")
         if f.share_growth is not None:
             if f.share_growth > 0.15:
-                flag(8, f"Share count grew {f.share_growth:.0%} (dilution)")
+                flag(8, f"Share count grew {f.share_growth:.0%} (dilution, or a merger: check)")
             elif f.share_growth > 0.05:
                 flag(4, f"Share count grew {f.share_growth:.0%}")
         if f.rev_growth is not None and f.rev_growth < -0.10:
@@ -91,9 +121,10 @@ def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
     reds = [e for e in events if e.severity == "red"]
     if reds:
         flag(min(24, 12 * len(reds)), "Red-flag filings: " + "; ".join(sorted({f"{e.label} ({e.date})" for e in reds})[:3]))
-    if any(e.form.startswith(("424B", "S-1", "S-3")) and e.severity == "watch" for e in events):
+    if any(e.is_offering and e.severity == "watch" for e in events):
         flag(5, "Recent offering / shelf filing: possible new share issuance")
-    if hist and hist.sell_usd_90d > 2 * max(hist.buy_usd_90d, 1.0) and hist.sell_usd_90d > 250_000:
-        flag(5, f"Insiders sold ${hist.sell_usd_90d:,.0f} in the last 90 days")
     score = min(100, sum(p for p, _ in flags))
-    return RiskResult(score, risk_band(score), sorted(flags, reverse=True))
+    overrides = sorted({f"{e.label} ({e.date})" for e in events if e.override})
+    missing = list(missing)
+    band = "High" if overrides else ("Incomplete" if missing else risk_band(score))
+    return RiskResult(score, band, sorted(flags, reverse=True), overrides, missing)
