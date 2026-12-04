@@ -20,6 +20,7 @@ class Purchase:
     shares: float
     price: float | None
     value: float
+    filed_at: str = ""    # when the SEC accepted the filing (from the feed), ISO 8601
 
 
 def _strip_ns(root: ET.Element) -> None:
@@ -47,7 +48,8 @@ def _role(owner: ET.Element) -> str:
     return ", ".join(parts) or _txt(rel, "otherText") or "Insider"
 
 
-def parse_form4(xml_bytes: bytes, accession: str = "", index_url: str = "") -> list[Purchase]:
+def parse_form4(xml_bytes: bytes, accession: str = "", index_url: str = "",
+                filed_at: str = "") -> list[Purchase]:
     """Open-market purchases (code 'P', acquired) from one Form 4 / 4-A.
 
     Jointly filed forms (several reporting owners) are treated as ONE insider,
@@ -93,5 +95,5 @@ def parse_form4(xml_bytes: bytes, accession: str = "", index_url: str = "") -> l
             f"{issuer_cik}|{insider_key}|{tx_date}|{shares}|{price}".encode()).hexdigest()[:16]
         out.append(Purchase(uid, accession, index_url, issuer_cik, issuer_name, ticker,
                             insider, insider_key, role, tx_date, shares, price,
-                            shares * price if price is not None else 0.0))
+                            shares * price if price is not None else 0.0, filed_at))
     return out

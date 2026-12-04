@@ -7,6 +7,7 @@ import requests
 from .clusters import find_clusters, find_large_buys
 from .config import Config
 from .form4 import parse_form4
+from .issuers import check_issuer, timing_line
 from .notify import format_cluster, format_large
 from .state import State
 from . import analysis_hook
@@ -16,12 +17,14 @@ PAGE_SIZE = 100
 
 def run_once(cfg: Config, client, notifier, now: datetime | None = None,
              persist: bool = True, analyzer=None) -> dict:
+    fixed_clock = now is not None                     # tests pass a fixed time; live runs use the real clock
     now = now or datetime.now(timezone.utc)
+    clock = (lambda: now) if fixed_clock else (lambda: datetime.now(timezone.utc))
     state = State.load(cfg.state_path)
     first_run = state.is_new
     summary = {"first_run": first_run, "new_filings": 0, "new_purchases": 0,
                "cluster_alerts": 0, "large_alerts": 0, "fetch_errors": 0, "feed_error": None,
-               "analyses_sent": 0}
+               "analyses_sent": 0, "fund_skipped": 0}
 
     # 1. collect filings we haven't processed (feed is newest-first)
     fresh, queued, pages_ok = [], set(), 0
@@ -70,7 +73,7 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
         if xml is not None:
             try:
                 summary["new_purchases"] += state.add_purchases(
-                    parse_form4(xml, entry.accession, entry.index_url))
+                    parse_form4(xml, entry.accession, entry.index_url, entry.updated))
             except Exception as e:      # malformed filing: log, don't loop on it forever
                 print(f"could not parse {entry.accession}: {type(e).__name__}: {e}")
         state.mark_seen(entry.accession, now)
@@ -90,7 +93,18 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
             continue
         if first_run:
             state.mark_alerted(key, now)       # baseline: don't blast old history
-        elif notifier.send(text):
+            continue
+        fund, why = check_issuer(state, client, obj.issuer_cik, now)
+        if fund:                               # ETF / fund / commodity trust: not an operating-company signal
+            print(f"skipped fund alert {obj.ticker} ({obj.issuer_name}): {why}")
+            state.mark_alerted(key, now)
+            summary["fund_skipped"] += 1
+            continue
+        line, secs = timing_line(obj.purchases if kind == "cluster" else [obj], clock())
+        if line:
+            text = text + "\n" + line
+            print(f"latency {kind} {obj.ticker}: {secs:.0f}s from SEC acceptance to send")
+        if notifier.send(text):
             state.mark_alerted(key, now)       # only after a successful send
             summary[counter] += 1
             delivered.append((kind, obj))

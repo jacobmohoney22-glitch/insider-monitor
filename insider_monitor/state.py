@@ -10,6 +10,7 @@ from .form4 import Purchase
 
 SEEN_TTL_DAYS = 30
 ALERT_TTL_DAYS = 45
+ISSUER_TTL_DAYS = 30      # re-check whether an issuer is a fund after this long
 
 
 class State:
@@ -23,6 +24,7 @@ class State:
         self.seen: dict[str, str] = dict(d.get("seen", {}))          # accession -> iso ts
         self.alerted: dict[str, str] = dict(d.get("alerted", {}))    # alert key -> iso ts
         self.purchases: dict[str, dict] = dict(d.get("purchases", {}))  # uid -> purchase
+        self.issuers: dict[str, dict] = dict(d.get("issuers", {}))      # issuer cik -> {fund, why, checked}
 
     @property
     def is_new(self) -> bool:
@@ -47,7 +49,8 @@ class State:
         with os.fdopen(fd, "w") as f:
             json.dump({"started": self.started, "seen": self.seen,
                        "alerted": self.alerted, "purchases": self.purchases,
-                       "feed_failures": self.feed_failures, "feed_alerted": self.feed_alerted},
+                       "feed_failures": self.feed_failures, "feed_alerted": self.feed_alerted,
+                       "issuers": self.issuers},
                       f, indent=1, sort_keys=True)
         os.replace(tmp, path)   # atomic: never leaves a half-written file
 
@@ -74,5 +77,6 @@ class State:
             return datetime.fromisoformat(ts) < now - timedelta(days=days)
         self.seen = {k: v for k, v in self.seen.items() if not older(v, SEEN_TTL_DAYS)}
         self.alerted = {k: v for k, v in self.alerted.items() if not older(v, ALERT_TTL_DAYS)}
+        self.issuers = {k: v for k, v in self.issuers.items() if not older(v["checked"], ISSUER_TTL_DAYS)}
         cutoff = (now - timedelta(days=window_days + 7)).date().isoformat()
         self.purchases = {k: v for k, v in self.purchases.items() if v["tx_date"] >= cutoff}

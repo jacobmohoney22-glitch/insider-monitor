@@ -12,6 +12,7 @@ from requests.adapters import HTTPAdapter, Retry
 ATOM = "{http://www.w3.org/2005/Atom}"
 ACCESSION_RE = re.compile(r"(\d{10}-\d{2}-\d{6})")
 HREF_XML_RE = re.compile(r"""href=['"]([^'"]+\.xml)['"]""", re.I)
+SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
 FEED_URL = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4"
             "&company=&dateb=&owner=include&start={start}&count={count}&output=atom")
 
@@ -90,3 +91,10 @@ class EdgarClient:
     def form4_xml(self, index_url: str) -> bytes | None:
         link = pick_xml_link(self._get(index_url).text)
         return self._get(link).content if link else None
+
+    def issuer_profile(self, cik: str) -> dict:
+        """Name, industry code and the form types the issuer files (used to spot funds/ETFs)."""
+        d = self._get(SUBMISSIONS_URL.format(cik=int(cik))).json()
+        recent = (d.get("filings") or {}).get("recent") or {}
+        return {"name": d.get("name") or "", "sic": str(d.get("sic") or ""),
+                "entity_type": d.get("entityType") or "", "forms": sorted(set(recent.get("form", [])))}
