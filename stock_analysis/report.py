@@ -49,6 +49,7 @@ class Report:
     market_cap: float | None = None
     valuation: dict = field(default_factory=dict)
     gaps: list[str] = field(default_factory=list)
+    price_notes: list[str] = field(default_factory=list)  # first-choice price sources that failed
     missing: list[str] = field(default_factory=list)      # inputs the risk score could not use
     going_concern: str = ""                               # the sentence found, if any
     today: str = ""
@@ -120,6 +121,7 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
         bars, provider, notes = got
         if bars:
             rep.stats, rep.price_provider = compute_stats(bars), provider
+            rep.price_notes = list(notes)
         else:
             rep.gaps.append("price history: " + ("; ".join(notes) or "no data"))
         if rep.stats and rep.stats.price_date < (today - timedelta(days=STALE_DAYS)).isoformat():
@@ -175,6 +177,18 @@ def _e(s: str) -> str:
 
 def _small_pct(x: float) -> str:
     return f"{x:.2%}" if x >= 0.0001 else "under 0.01%"
+
+
+def _heavy_selling(rep: Report) -> str:
+    """A visible note when insiders sold much more than they bought. Not scored: research finds
+    insider selling predicts little, but a reader should still see it."""
+    h = rep.history
+    if not h or h.sell_usd < 1_000_000 or h.sell_usd <= 2 * h.buy_usd:
+        return ""
+    share = f", about {h.sell_usd / rep.market_cap:.1%} of market value" if rep.market_cap else ""
+    since = f" since {h.covered_from} (older filings not read)" if h.covered_from else " in 12m"
+    return (f"Insiders sold {usd(h.sell_usd)} vs bought {usd(h.buy_usd)}{since}{share}. "
+            "Shown for awareness, not scored (insider selling predicts little on its own)")
 
 
 def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> str:
@@ -260,6 +274,9 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
             src = f", {rep.price_provider}" if rep.price_provider else ""
             cap = f", market cap {usd(rep.market_cap)}" if rep.market_cap else ""
             L.append(f"${s.price:,.2f} ({when}{src}){cap}")
+            if rep.price_notes:
+                L.append(f"Note: using the backup price source ({_e(rep.price_provider)}); "
+                         + "; ".join(_e(n[:80]) for n in rep.price_notes[:2]))
             L.append(f"52-week ${s.lo52:,.2f} to ${s.hi52:,.2f} ({pct(s.from_high)} from high)"
                      + (" [from closing prices: an intraday print looked like a bad tick]" if s.range_from_closes else ""))
             rr = f"1m {pct(s.ret_1m)}, 3m {pct(s.ret_3m)}, 1y {pct(s.ret_1y)}"
@@ -286,14 +303,15 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
         # 4 - risk
         r = rep.risk
         if r:
+            vol = f" · <b>Volatility: {volatility_band(s.vol_ann)}</b>" if s and s.vol_ann is not None else ""
             if r.overrides:
-                L.append(f"\n⛔ <b>4 · Risk: High (override)</b> ({r.score}/100 from flags)")
+                L.append(f"\n⛔ <b>4 · Risk: High (override)</b> ({r.score}/100 from flags){vol}")
                 L.extend(f"⛔ {_e(o)}" for o in r.overrides)
             elif r.incomplete:
                 L.append(f"\n<b>4 · Risk: Incomplete</b> (partial score {r.score}/100; missing: "
-                         + "; ".join(_e(m) for m in r.missing) + ")")
+                         + "; ".join(_e(m) for m in r.missing) + f"){vol}")
             else:
-                L.append(f"\n<b>4 · Risk: {r.band}</b> ({r.score}/100)")
+                L.append(f"\n<b>4 · Risk: {r.band}</b> ({r.score}/100){vol}")
             for p, t in r.flags[:5]:
                 L.append(f"• {_e(t)} (+{p})")
             if len(r.flags) > 5:
@@ -301,6 +319,9 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
                 L.append(f"• +{len(rest)} smaller flag{'s' if len(rest) > 1 else ''} (+{sum(p for p, _ in rest)})")
             if not r.flags:
                 L.append("• No risk flags triggered by the data available")
+            sold = _heavy_selling(rep)
+            if sold:
+                L.append(f"ℹ️ {sold}")
         # 5 - levels
         lv = rep.levels
         if lv:

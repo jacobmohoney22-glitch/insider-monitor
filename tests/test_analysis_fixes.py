@@ -253,3 +253,31 @@ def test_crowded_report_fits_telegram():
     rep = analyze(full_world(subs=subs, report_text=doc), buyer_signal(), acfg(account_size=100_000), TODAY)
     text = format_report(rep)
     assert len(text) <= 3900 and "Risk: High (override)" in text
+
+
+# ================= display follow-ups =================
+def test_risk_heading_shows_volatility():
+    rep = analyze(full_world(), buyer_signal(), acfg(), TODAY)
+    assert "4 · Risk: Low</b> (" in format_report(rep) and "· <b>Volatility: Low</b>" in format_report(rep)
+
+
+def test_backup_price_source_is_named():
+    class Backup(type(full_world())):
+        def prices(self, sym):
+            bars = self.spy if sym == "SPY" else self.bars
+            return bars, "yahoo", ["stooq: blocked (not a CSV)"]
+    w = full_world()
+    w.__class__ = Backup
+    text = format_report(analyze(w, buyer_signal(), acfg(), TODAY))
+    assert "Note: using the backup price source (yahoo); stooq: blocked" in text
+
+
+def test_heavy_insider_selling_is_shown_but_not_scored():
+    rep = analyze(full_world(), buyer_signal(), acfg(), TODAY)
+    score = rep.risk.score
+    rep.history = HistoryStats(filings=120, buys=0, buy_usd=0.0, sells=36, sell_usd=987.2e6, covered_from="2026-01-20")
+    text = format_report(rep)
+    assert "Insiders sold $987.2M vs bought $0 since 2026-01-20 (older filings not read)" in text
+    assert "of market value" in text and "not scored" in text and rep.risk.score == score
+    rep.history = HistoryStats(filings=10, buy_usd=2e6, sell_usd=3e6)                     # not 2x the buying
+    assert "Insiders sold" not in format_report(rep)
