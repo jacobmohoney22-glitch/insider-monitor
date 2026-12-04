@@ -51,6 +51,8 @@ class Event:
     form: str
     label: str
     severity: str          # "red" | "watch" | "info"
+    accession: str = ""    # where the filing lives on EDGAR (used to read 8-K text)
+    doc: str = ""
 
     @property
     def override(self) -> bool:
@@ -74,21 +76,23 @@ def recent_events(subs: dict, today: date, days: int = 180) -> list[Event]:
     """Notable recent SEC filings, newest first: deals, offerings, red-flag notices."""
     rec = ((subs or {}).get("filings") or {}).get("recent") or {}
     forms, dates, items = rec.get("form", []), rec.get("filingDate", []), rec.get("items", [])
+    accs, docs = rec.get("accessionNumber", []), rec.get("primaryDocument", [])
     cutoff = (today - timedelta(days=days)).isoformat()
     out: list[Event] = []
     for i, form in enumerate(forms):
         d = dates[i] if i < len(dates) else ""
         if d < cutoff:
             continue
+        acc, doc = (accs[i] if i < len(accs) else ""), (docs[i] if i < len(docs) else "")
         if form.startswith("8-K"):
             for code in (items[i] if i < len(items) else "").split(","):
                 code = code.strip()
                 if code in ITEMS and ITEMS[code][1] != "info":
-                    out.append(Event(d, f"8-K {code}", ITEMS[code][0], ITEMS[code][1]))
+                    out.append(Event(d, f"8-K {code}", ITEMS[code][0], ITEMS[code][1], acc, doc))
         else:
             c = classify_form(form)
             if c and c[1] != "info":
-                out.append(Event(d, form, c[0], c[1]))
+                out.append(Event(d, form, c[0], c[1], acc, doc))
     return sorted(out, key=lambda e: e.date, reverse=True)
 
 
@@ -120,3 +124,79 @@ def going_concern_sentence(doc: str) -> str | None:
         if _POSITIVE.search(sentence) and not _HEDGED.search(sentence):
             return sentence.strip()
     return None
+
+
+# ------------------------------------------------------------------------------------------
+# Reading 8-K text for auditor changes (item 4.01) and officer changes (item 5.02).
+READ_ITEMS = ("8-K 4.01", "8-K 5.02")
+_OFFICERS = (("CEO", re.compile(r"chief executive officer|\bCEO\b", re.I)),
+             ("CFO", re.compile(r"chief financial officer|principal financial officer|\bCFO\b", re.I)),
+             ("chief accounting officer", re.compile(r"chief accounting officer|principal accounting officer", re.I)),
+             ("COO", re.compile(r"chief operating officer|\bCOO\b", re.I)),
+             ("President", re.compile(r"(?<!vice )(?<!vice-)\bpresident\b", re.I)))
+_LEAVE = re.compile(r"\b(resign\w*|terminat\w*|step(ped|s)? down|depart\w*|separat\w*|removed|will not continue)\b", re.I)
+_RETIRE = re.compile(r"\bretir\w*", re.I)
+_APPOINT = re.compile(r"\b(appoint\w*|elect(ed|ion)|named|promot\w*|hired)\b", re.I)
+# hypothetical / contract language ("if his employment is terminated, he is entitled to ...")
+_IF = re.compile(r"\b(if|in the event|would|should|entitled|severance|unless|in connection with any)\b", re.I)
+_SUDDEN = re.compile(r"effective immediately|with immediate effect", re.I)
+
+
+def _sentences(doc: str) -> list[str]:
+    text = html.unescape(re.sub(r"<[^>]+>", " ", doc or ""))
+    text = re.sub(r"\s+", " ", text)
+    return [x.strip() for x in re.split(r"(?<=[.;])\s+", text) if 20 < len(x) < 800]
+
+
+def classify_auditor_change(doc: str) -> tuple[str, str] | None:
+    """(label, severity) for an 8-K item 4.01, or None if the text doesn't say."""
+    every = _sentences(doc)
+    sents = [x for x in every if re.search(r"accounting firm|auditor|accountant", x, re.I)]
+    text = " ".join(sents)
+    disagreement = any(re.search(r"\bdisagreements?\b", x, re.I)
+                       and not re.search(r"\b(no|not|were no|was no|any|if)\b", x, re.I) for x in every)
+    if disagreement:
+        return "Auditor change with a reported disagreement", "red"
+    if re.search(r"\bresign\w*|declined to stand for re-?(appointment|election)|will not stand for re-?(appointment|election)", text, re.I):
+        return "Auditor resigned", "red"
+    if re.search(r"\bdismiss\w*", text, re.I):
+        return "Company dismissed its auditor (usually a routine switch)", "watch"
+    return None
+
+
+def classify_officer_change(doc: str) -> tuple[str, str] | None:
+    """(label, severity) for an 8-K item 5.02, or None if no officer is named."""
+    leaving, retiring, joining, sudden = [], [], [], False
+    for x in _sentences(doc):
+        roles = [name for name, rx in _OFFICERS if rx.search(x)]
+        if not roles or re.search(r"\binterim\b", x, re.I) and _APPOINT.search(x):
+            continue
+        if _IF.search(x):
+            continue
+        if _LEAVE.search(x):
+            leaving += roles
+            sudden = sudden or bool(_SUDDEN.search(x))
+        elif _RETIRE.search(x):
+            retiring += roles
+        elif _APPOINT.search(x):
+            joining += roles
+    top = lambda rs: [r for r in ("CEO", "CFO", "chief accounting officer", "COO", "President") if r in rs]
+    if top(leaving):
+        who = " and ".join(top(leaving)[:2])
+        key = {"CEO", "CFO", "chief accounting officer"} & set(leaving)
+        return (f"{who} resigned or was removed" + (" (effective immediately)" if sudden else ""),
+                "red" if key else "watch")
+    if top(retiring):
+        return f"{' and '.join(top(retiring)[:2])} retiring", "watch"
+    if top(joining):
+        return f"New {' and '.join(top(joining)[:2])} appointed", "watch"
+    return None
+
+
+def refine_event(e: Event, doc: str) -> Event:
+    """Replace an item-number label with what the 8-K text actually says (if it says)."""
+    got = classify_auditor_change(doc) if e.form == "8-K 4.01" else (
+        classify_officer_change(doc) if e.form == "8-K 5.02" else None)
+    if not got:
+        return e
+    return Event(e.date, e.form, got[0], got[1], e.accession, e.doc)

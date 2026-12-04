@@ -52,8 +52,10 @@ def compute_levels(s: StockStats, conviction: str, risk: str, cfg: AnalysisConfi
                 targets=[(m, p + m * risk_ps, m * risk_ps / p) for m in cfg.tp_multiples], resistance=s.hi52)
     if loss_pct > cfg.max_loss_pct:
         lv.too_volatile = True
+        size_hint = ("the share count below is already reduced for it" if cfg.account_size > 0
+                     else "set ACCOUNT_SIZE to see a position size that allows for it")
         notes.append(f"Too volatile for your {cfg.max_loss_pct:g}% max-loss setting: the stop needs {loss_pct:.0f}% "
-                     f"room. Skip it, or accept a small position (the sizing below already shrinks it)")
+                     f"room. Skip it, or accept a small position ({size_hint})")
     try:
         lv.time_exit = (date.fromisoformat(s.price_date) + timedelta(days=cfg.hold_days)).isoformat()
     except ValueError:

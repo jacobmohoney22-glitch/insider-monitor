@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from .config import AnalysisConfig
-from .events import Event, going_concern_sentence, latest_report, recent_events
+from .events import READ_ITEMS, Event, going_concern_sentence, latest_report, recent_events, refine_event
 from .fundamentals import Fundamentals, extract_fundamentals
 from .indicators import StockStats, compute_stats
 from .insiders import (BuyerContext, HistoryStats, buyer_contexts, conviction_band, fetch_history,
@@ -16,6 +16,7 @@ from .models import Signal
 from .risk import RiskResult, assess, volatility_band
 
 FUND_WORDS = re.compile(r"\b(ETF|FUND|PORTFOLIO|SERIES|TRUST)\b", re.I)
+MAX_8K_READS = 4                          # 8-K documents read per report (about half a second each)
 STALE_DAYS = 7                            # price data older than this (calendar days) is not used
 
 
@@ -112,6 +113,17 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
                     rep.going_concern = sentence[:240]
                     rep.events.insert(0, Event(lr[0], "GOING CONCERN",
                                                f"Going-concern doubt stated in the {lr[1]} (check the wording)", "red"))
+        # read the text of recent auditor-change (4.01) and officer-change (5.02) 8-Ks
+        texts: dict[str, str | None] = {}
+        refined = []
+        for e in rep.events:
+            if e.form in READ_ITEMS and e.accession and e.doc:
+                if e.accession not in texts and len(texts) < MAX_8K_READS:
+                    texts[e.accession] = guard("8-K text", lambda e=e: src.filing_text(cik, e.accession, e.doc))
+                if texts.get(e.accession):
+                    e = refine_event(e, texts[e.accession])
+            refined.append(e)
+        rep.events = refined
     if rep.fundamentals is None:
         rep.missing.append("financial statements")
 

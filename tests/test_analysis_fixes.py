@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
+import requests
 
 from stock_analysis.events import Event, going_concern_sentence, latest_report, recent_events
 from stock_analysis.fundamentals import extract_fundamentals
@@ -281,3 +282,99 @@ def test_heavy_insider_selling_is_shown_but_not_scored():
     assert "of market value" in text and "not scored" in text and rep.risk.score == score
     rep.history = HistoryStats(filings=10, buy_usd=2e6, sell_usd=3e6)                     # not 2x the buying
     assert "Insiders sold" not in format_report(rep)
+
+
+# ================= 8-K text: auditor (4.01) and officer (5.02) changes =================
+from stock_analysis.events import classify_auditor_change, classify_officer_change  # noqa: E402
+
+NO_DISAGREE = ("<p>There were no disagreements with Smith LLP on any matter of accounting principles or practices, "
+               "which disagreements, if not resolved to the satisfaction of Smith LLP, would have caused it to make "
+               "reference thereto in its reports.</p>")
+
+
+@pytest.mark.parametrize("doc, expect", [
+    ("<p>On November 20, 2026, Smith LLP notified the Audit Committee that it resigned as the Company's independent "
+     "registered public accounting firm.</p>" + NO_DISAGREE, ("Auditor resigned", "red")),
+    ("<p>Smith LLP informed the Company that it declined to stand for re-appointment as the Company's independent "
+     "registered public accounting firm.</p>" + NO_DISAGREE, ("Auditor resigned", "red")),
+    ("<p>The Audit Committee approved the dismissal of Smith LLP as the Company's independent registered public "
+     "accounting firm.</p>" + NO_DISAGREE, ("Company dismissed its auditor (usually a routine switch)", "watch")),
+    ("<p>The Audit Committee dismissed Smith LLP as the Company's independent registered public accounting firm.</p>"
+     "<p>During the 2025 audit there was a disagreement with Smith LLP regarding revenue recognition.</p>",
+     ("Auditor change with a reported disagreement", "red")),
+    ("<p>Item 4.01 Changes in Registrant's Certifying Accountant. See the attached letter.</p>", None)])
+def test_classify_auditor_change(doc, expect):
+    assert classify_auditor_change(doc) == expect
+
+
+@pytest.mark.parametrize("doc, expect", [
+    ("<p>On November 30, 2026, Jane Doe notified the Board of her resignation as Chief Financial Officer of the "
+     "Company, effective immediately.</p><p>Ms. Doe's resignation was not the result of any disagreement with the Company.</p>",
+     ("CFO resigned or was removed (effective immediately)", "red")),
+    ("<p>John Roe, the Company's Chief Executive Officer, informed the Board of his intention to retire effective "
+     "March 31, 2027.</p><p>The Board appointed Mary Major as Chief Executive Officer effective upon Mr. Roe's retirement.</p>",
+     ("CEO retiring", "watch")),
+    ("<p>The Board appointed Sam Lee as Chief Financial Officer, effective December 1, 2026.</p><p>If the Company "
+     "terminates Mr. Lee's employment as Chief Financial Officer without cause, he will receive twelve months of salary.</p>",
+     ("New CFO appointed", "watch")),
+    ("<p>Kim Park resigned as Chief Operating Officer to pursue other opportunities.</p>",
+     ("COO resigned or was removed", "watch")),
+    ("<p>Tom Brown, Vice President of Sales, resigned from the Company.</p>", None),                 # not a top officer
+    ("<p>The Board elected Pat Smith as a director of the Company.</p>", None)])                     # director only
+def test_classify_officer_change(doc, expect):
+    assert classify_officer_change(doc) == expect
+
+
+class TextWorld(type(full_world())):
+    """Returns a different 8-K text per filing and counts reads."""
+    docs: dict = {}
+    reads: list = []
+
+    def filing_text(self, cik, acc, fname):
+        self.reads.append(acc)
+        if acc not in self.docs:
+            return "<p>The Company had a good year.</p>"                  # the 10-Q (going-concern check)
+        if isinstance(self.docs[acc], Exception):
+            raise self.docs[acc]
+        return self.docs[acc]
+
+
+def text_world(eight_ks, docs):
+    w = full_world(subs=make_subs(eight_ks=eight_ks, form4=[("2026-11-05", "A-1"), ("2026-11-06", "A-2")]))
+    w.__class__ = TextWorld
+    w.docs, w.reads = docs, []
+    return w
+
+
+CFO_GONE = "<p>Jane Doe resigned as Chief Financial Officer, effective immediately.</p>"
+
+
+def test_officer_8k_text_changes_label_and_risk():
+    w = text_world([("2026-11-01", "5.02")], {"0001-26-900000": CFO_GONE})
+    rep = analyze(w, buyer_signal(), acfg(), TODAY)
+    e = [e for e in rep.events if e.form == "8-K 5.02"][0]
+    assert e.label == "CFO resigned or was removed (effective immediately)" and e.severity == "red"
+    assert any("Red-flag filings: CFO resigned" in t for _, t in rep.risk.flags)
+    assert "⚠️ 2026-11-01 8-K 5.02: CFO resigned or was removed" in format_report(rep)
+
+
+def test_8k_reads_are_capped_and_shared_per_filing():
+    eks = [(f"2026-10-{10 + i:02d}", "5.02") for i in range(6)] + [("2026-11-02", "4.01,5.02")]
+    w = text_world(eks, {})
+    analyze(w, buyer_signal(), acfg(), TODAY)
+    eight_k_reads = [a for a in w.reads if a.startswith("0001-26-9")]
+    assert len(eight_k_reads) == 4 and len(set(eight_k_reads)) == 4      # max 4, each filing read once
+
+
+def test_failed_8k_read_keeps_the_item_label():
+    w = text_world([("2026-11-01", "4.01")], {"0001-26-900000": requests.ConnectionError("down")})
+    rep = analyze(w, buyer_signal(), acfg(), TODAY)
+    e = [e for e in rep.events if e.form == "8-K 4.01"][0]
+    assert e.label.startswith("Auditor change (resigned or dismissed") and any("8-K text" in g for g in rep.gaps)
+    assert not rep.risk.incomplete                                       # a missing 8-K read isn't a missing input
+
+
+def test_too_volatile_wording_matches_account_settings():
+    wild = stock(atr_=10.0)
+    assert "set ACCOUNT_SIZE" in compute_levels(wild, "Moderate", "Low", acfg()).notes[0]
+    assert "share count below" in compute_levels(wild, "Moderate", "Low", acfg(account_size=50_000)).notes[0]
