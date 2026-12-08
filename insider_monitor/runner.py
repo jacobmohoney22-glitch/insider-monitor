@@ -120,10 +120,12 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
         state.save(cfg.state_path)
 
     # 5. optional follow-up analysis. Runs AFTER the alerts are sent and the state is saved, and
-    # can never affect them: any failure here is logged and ignored.
-    if delivered and cfg.analysis_enabled and not first_run:
+    # can never affect them: any failure here is logged and ignored. Live runs also work through
+    # alerts left waiting by earlier runs, so it runs even when nothing new was delivered.
+    if cfg.analysis_enabled and not first_run:
         try:
-            summary["analyses_sent"] = analysis_hook.run_analysis(cfg, notifier, delivered, now, analyzer)
+            summary["analyses_sent"] = analysis_hook.run_analysis(cfg, notifier, delivered, now, analyzer,
+                                                                  persist=persist)
         except Exception as e:
             print(f"analysis step failed: {type(e).__name__}: {e}")
     return summary

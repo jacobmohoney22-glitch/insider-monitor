@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-from datetime import datetime
+import json
+import os
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+
+QUEUE_MAX_AGE = timedelta(days=2)     # alerts not analysed within 2 days are logged as expired
+LOG_TEXT_MAX = 160                    # keep each logged reason / flag short
 
 
 def signals_from_alerts(delivered):
@@ -32,32 +38,148 @@ def signals_from_alerts(delivered):
     return sorted(best.values(), key=lambda s: s.total_usd, reverse=True)
 
 
+def _short(items, n=8):
+    return [str(x)[:LOG_TEXT_MAX] for x in list(items or [])[:n]]
+
+
+def report_record(rep) -> dict:
+    """The parts of an analysis worth keeping for later scoring against what the stock did."""
+    conv, risk, lv, st = rep.conviction, rep.risk, rep.levels, rep.stats
+    return {
+        "issuer_type": rep.issuer_type, "financial": rep.financial, "market_cap": rep.market_cap,
+        "conviction_score": conv[0] if conv else None, "conviction_band": conv[1] if conv else None,
+        "conviction_reasons": _short(conv[2] if conv else [], 12),
+        "risk_score": risk.score if risk else None, "risk_band": risk.band if risk else None,
+        "risk_flags": _short([f[1] for f in risk.flags] if risk else []),
+        "risk_overrides": _short(risk.overrides if risk else []),
+        "price": st.price if st else None, "price_date": getattr(st, "price_date", None) if st else None,
+        "price_provider": rep.price_provider,
+        "stop": lv.stop if lv else None, "stop_pct": lv.stop_pct if lv else None,
+        "targets": [list(t) for t in lv.targets] if lv else [],
+        "size_mult": lv.size_mult if lv else None, "too_volatile": lv.too_volatile if lv else None,
+        "time_exit": lv.time_exit if lv else "",
+        "gaps": _short(rep.gaps), "missing": _short(rep.missing),
+    }
+
+
 def make_analyzer():
-    """Real analyzer: free SEC + price data. Imported lazily so a problem here can't stop the monitor."""
+    """Real analyzer: free SEC + price data. Imported lazily so a problem here can't stop the monitor.
+    Returns (telegram text, record to log); `analyzer.out_of_time()` says when the run's budget is spent."""
     from stock_analysis.config import AnalysisConfig
     from stock_analysis.http import Deadline, Http
     from stock_analysis.report import analyze, format_report
     from stock_analysis.sources import Sources
     acfg = AnalysisConfig.from_env()
-    src = Sources(Http(acfg.user_agent, Deadline(acfg.deadline_s)))      # one time budget for the run
+    deadline = Deadline(acfg.deadline_s)
+    src = Sources(Http(acfg.user_agent, deadline))                       # one time budget for the run
 
     def analyzer(signal, today):
-        return format_report(analyze(src, signal, acfg, today), label="INSIDER ANALYSIS")
+        rep = analyze(src, signal, acfg, today)
+        return format_report(rep, label="INSIDER ANALYSIS"), report_record(rep)
+    analyzer.out_of_time = deadline.expired
     return analyzer
 
 
-def run_analysis(cfg, notifier, delivered, now: datetime, analyzer=None) -> int:
-    signals = signals_from_alerts(delivered)[:cfg.analysis_max_per_run]
-    if not signals:
+# ---------- queue and log files (next to state.json, saved to the monitor-state branch) ----------
+def _paths(cfg):
+    d = os.path.dirname(cfg.state_path) or "."
+    return os.path.join(d, "analysis_queue.json"), os.path.join(d, "analysis_log.jsonl")
+
+
+def _signal_to_dict(sig) -> dict:
+    return {"ticker": sig.ticker, "issuer_name": sig.issuer_name, "cik": sig.cik, "kind": sig.kind,
+            "buyers": [asdict(b) for b in sig.buyers]}
+
+
+def _signal_from_dict(d):
+    from stock_analysis.models import Buyer, Signal
+    return Signal(ticker=d["ticker"], issuer_name=d.get("issuer_name", ""), cik=d.get("cik", ""),
+                  kind=d.get("kind", "manual"), buyers=[Buyer(**b) for b in d.get("buyers", [])])
+
+
+def _load_queue(path) -> list[dict]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            q = json.load(fh)
+        return q if isinstance(q, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _log_entry(sig, alert_at: str, now: datetime, status: str, sent: bool = False, record=None, error=""):
+    return {"logged_at": now.astimezone(timezone.utc).isoformat(timespec="seconds"), "alert_at": alert_at,
+            "status": status, "ticker": sig.ticker, "issuer": sig.issuer_name, "cik": sig.cik, "kind": sig.kind,
+            "total_usd": round(sig.total_usd, 2), "buyers": len(sig.buyers),
+            "roles": sorted({b.role for b in sig.buyers if b.role})[:6],
+            "first_trade": sig.first_date, "last_trade": sig.last_date, "telegram_sent": sent,
+            **({"analysis": record} if record else {}), **({"error": error[:300]} if error else {})}
+
+
+def run_analysis(cfg, notifier, delivered, now: datetime, analyzer=None, persist: bool = False) -> int:
+    """Analyse this run's alerts (at most `analysis_max_per_run`, biggest first).
+
+    With persist=True (live runs), alerts beyond the cap or the time budget wait in a queue and are
+    analysed in later runs, and every result is appended to analysis_log.jsonl so the scores can be
+    compared with what each stock did afterwards. A queued alert still waiting after 2 days is logged
+    as expired. With persist=False (dry runs, direct calls), nothing is written."""
+    stamp = now.astimezone(timezone.utc).isoformat(timespec="seconds")
+    qpath, lpath = _paths(cfg)
+    queue = _load_queue(qpath) if persist else []
+    log: list[dict] = []
+    # oldest waiting alerts first, then this run's (biggest first); one entry per ticker
+    fresh = [{"alert_at": stamp, "signal": _signal_to_dict(s)} for s in signals_from_alerts(delivered)]
+    tickers_now = {e["signal"]["ticker"] for e in fresh}
+    waiting = []
+    for e in queue:
+        if e["signal"]["ticker"] in tickers_now:
+            continue                                    # a newer alert on the same company replaces it
+        try:
+            age = now - datetime.fromisoformat(e["alert_at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if age > QUEUE_MAX_AGE:
+            log.append(_log_entry(_signal_from_dict(e["signal"]), e["alert_at"], now, "expired"))
+            continue
+        waiting.append(e)
+    todo = waiting + fresh
+    if not todo:
+        if persist:
+            _save(qpath, lpath, [], log)
         return 0
     analyzer = analyzer or make_analyzer()
-    sent = 0
-    for sig in signals:
+    out_of_time = getattr(analyzer, "out_of_time", lambda: False)
+    sent, done = 0, 0
+    for e in todo:
+        if done >= cfg.analysis_max_per_run or out_of_time():
+            break
+        done += 1
+        sig = _signal_from_dict(e["signal"]) if persist else None
+        if sig is None:                                 # direct calls keep the original Signal objects
+            sig = next(s for s in signals_from_alerts(delivered) if s.ticker == e["signal"]["ticker"])
         try:
-            text = analyzer(sig, now.date())
-        except Exception as e:                      # one bad company must not block the others
-            print(f"analysis failed for {sig.ticker}: {type(e).__name__}: {e}")
+            res = analyzer(sig, now.date())
+        except Exception as ex:                         # one bad company must not block the others
+            print(f"analysis failed for {sig.ticker}: {type(ex).__name__}: {ex}")
+            log.append(_log_entry(sig, e["alert_at"], now, "failed", error=f"{type(ex).__name__}: {ex}"))
             continue
-        if text and notifier.send(text):
-            sent += 1
+        text, record = res if isinstance(res, tuple) else (res, None)
+        ok = bool(text) and notifier.send(text)
+        sent += ok
+        log.append(_log_entry(sig, e["alert_at"], now, "analysed", sent=ok, record=record))
+    if persist:
+        rest = todo[done:]
+        _save(qpath, lpath, rest, log)
+        if rest:
+            print(f"analysis: {len(rest)} alert(s) waiting for the next run")
     return sent
+
+
+def _save(qpath, lpath, queue, log):
+    os.makedirs(os.path.dirname(qpath) or ".", exist_ok=True)
+    with open(qpath + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(queue, fh)
+    os.replace(qpath + ".tmp", qpath)
+    if log:
+        with open(lpath, "a", encoding="utf-8") as fh:
+            for entry in log:
+                fh.write(json.dumps(entry, default=str) + "\n")

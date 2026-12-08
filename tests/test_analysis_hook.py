@@ -121,3 +121,116 @@ def test_failed_alert_send_means_no_analysis(tmp_path):
     bad = FakeNotifier(ok=False)
     run_once(c, make_world(CLUSTER), bad, now=NOW, analyzer=lambda s, t: called.append(1) or "x")
     assert called == []                                                          # nothing delivered, nothing to analyse
+
+
+# ---------- analysis log and carry-over queue (live runs only) ----------
+import json
+from datetime import timedelta
+
+
+def _log(c):
+    path = c.state_path.replace("state.json", "analysis_log.jsonl")
+    try:
+        return [json.loads(l) for l in open(path)]
+    except FileNotFoundError:
+        return []
+
+
+def _queue(c):
+    return json.load(open(c.state_path.replace("state.json", "analysis_queue.json")))
+
+
+def _alerts(n):
+    return [("large", P(f"P{i}", str(i), 100_000 * (i + 1), ticker=f"T{i}", cik=str(i))) for i in range(n)]
+
+
+def test_every_result_is_logged_with_scores(tmp_path):
+    c = Config(state_path=str(tmp_path / "state.json"), analysis_max_per_run=3)
+    rec = {"conviction_score": 55, "conviction_band": "Moderate", "risk_score": 30, "risk_band": "Moderate",
+           "price": 12.5, "stop": 10.0, "targets": [[1.5, 16.25, 0.3]]}
+    sent = analysis_hook.run_analysis(c, FakeNotifier(), _alerts(2), NOW,
+                                      lambda s, t: (f"REPORT {s.ticker}", rec), persist=True)
+    log = _log(c)
+    assert sent == 2 and [e["ticker"] for e in log] == ["T1", "T0"]
+    e = log[0]
+    assert e["status"] == "analysed" and e["telegram_sent"] is True and e["kind"] == "large"
+    assert e["analysis"]["conviction_score"] == 55 and e["total_usd"] == 200_000 and e["alert_at"].startswith("2026")
+    assert _queue(c) == []
+
+
+def test_alerts_over_the_cap_wait_for_the_next_run(tmp_path):
+    c = Config(state_path=str(tmp_path / "state.json"), analysis_max_per_run=2)
+    seen = []
+    an = lambda s, t: seen.append(s.ticker) or (f"R {s.ticker}", {"conviction_score": 1})
+    analysis_hook.run_analysis(c, FakeNotifier(), _alerts(5), NOW, an, persist=True)
+    assert seen == ["T4", "T3"] and [e["signal"]["ticker"] for e in _queue(c)] == ["T2", "T1", "T0"]
+    analysis_hook.run_analysis(c, FakeNotifier(), [], NOW + timedelta(minutes=10), an, persist=True)
+    assert seen == ["T4", "T3", "T2", "T1"]
+    first_alert = _log(c)[2]["alert_at"]
+    assert first_alert == NOW.astimezone(timezone.utc).isoformat(timespec="seconds")   # keeps the original alert time
+    analysis_hook.run_analysis(c, FakeNotifier(), [], NOW + timedelta(minutes=20), an, persist=True)
+    assert seen[-1] == "T0" and _queue(c) == [] and len(_log(c)) == 5
+
+
+def test_queued_alerts_expire_after_two_days(tmp_path):
+    c = Config(state_path=str(tmp_path / "state.json"), analysis_max_per_run=1)
+    an = lambda s, t: (f"R {s.ticker}", {})
+    analysis_hook.run_analysis(c, FakeNotifier(), _alerts(2), NOW, an, persist=True)
+    analysis_hook.run_analysis(c, FakeNotifier(), [], NOW + timedelta(days=3), an, persist=True)
+    assert [(e["ticker"], e["status"]) for e in _log(c)] == [("T1", "analysed"), ("T0", "expired")]
+    assert _queue(c) == []
+
+
+def test_newer_alert_replaces_a_waiting_one_for_the_same_company(tmp_path):
+    c = Config(state_path=str(tmp_path / "state.json"), analysis_max_per_run=1)
+    an = lambda s, t: (f"R {s.ticker}", {})
+    analysis_hook.run_analysis(c, FakeNotifier(), _alerts(2), NOW, an, persist=True)       # T0 waits
+    newer = [("large", P("New", "77", 50_000, ticker="T0", cik="0"))]
+    analysis_hook.run_analysis(c, FakeNotifier(), newer, NOW + timedelta(minutes=10), an, persist=True)
+    log = _log(c)
+    assert [e["ticker"] for e in log] == ["T1", "T0"] and log[1]["total_usd"] == 50_000
+    assert _queue(c) == []
+
+
+def test_failures_are_logged_and_out_of_time_stops_early(tmp_path):
+    c = Config(state_path=str(tmp_path / "state.json"), analysis_max_per_run=5)
+    calls = []
+
+    def an(s, t):
+        calls.append(s.ticker)
+        if s.ticker == "T2":
+            raise RuntimeError("boom")
+        return f"R {s.ticker}", {}
+    an.out_of_time = lambda: len(calls) >= 2
+    analysis_hook.run_analysis(c, FakeNotifier(), _alerts(3), NOW, an, persist=True)
+    assert calls == ["T2", "T1"]
+    assert [(e["ticker"], e["status"]) for e in _log(c)] == [("T2", "failed"), ("T1", "analysed")]
+    assert "boom" in _log(c)[0]["error"] and [e["signal"]["ticker"] for e in _queue(c)] == ["T0"]
+
+
+def test_dry_runs_and_direct_calls_write_nothing(tmp_path):
+    c = Config(state_path=str(tmp_path / "state.json"), analysis_max_per_run=1)
+    analysis_hook.run_analysis(c, FakeNotifier(), _alerts(3), NOW, lambda s, t: ("x", {}))
+    assert not (tmp_path / "analysis_log.jsonl").exists() and not (tmp_path / "analysis_queue.json").exists()
+
+
+def test_live_run_logs_analysis_and_dry_run_does_not(tmp_path):
+    c, n = baseline(tmp_path, analysis_enabled=True)
+    s = run_once(c, make_world(CLUSTER), n, now=NOW, analyzer=lambda sig, t: (f"R {sig.ticker}", {"risk_band": "Low"}))
+    assert s["analyses_sent"] == 1 and _log(c)[0]["analysis"]["risk_band"] == "Low"
+    c2, n2 = baseline(tmp_path / "dry", analysis_enabled=True)
+    run_once(c2, make_world(CLUSTER), n2, now=NOW, persist=False, analyzer=lambda sig, t: ("R", {}))
+    assert _log(c2) == []
+
+
+def test_report_record_from_a_real_report():
+    from stock_analysis.config import AnalysisConfig
+    from stock_analysis.models import Buyer, Signal
+    from stock_analysis.report import analyze
+    from tests.analysis_helpers import FakeSources
+    from datetime import date
+    sig = Signal("ACME", "Acme", "123", "cluster", [Buyer("Jane", "1", "CEO", 1000, 10.0, 10_000, "2026-11-02")])
+    rec = analysis_hook.report_record(analyze(FakeSources(), sig, AnalysisConfig(), date(2026, 11, 5)))
+    json.dumps(rec, default=str)                                                  # must be loggable
+    assert rec["conviction_band"] in ("Low", "Moderate", "High") and rec["risk_band"]
+    assert rec["price"] and rec["stop"] and rec["targets"]

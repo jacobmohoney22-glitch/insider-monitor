@@ -85,10 +85,21 @@ What the report contains
 
 Turn it on: repository variable `ANALYSIS_ENABLED` = `true`.
 Optional variables: `ANALYSIS_MAX_PER_RUN` (default 3), `ACCOUNT_SIZE` (enables share counts),
-`RISK_PER_TRADE_PCT` (default 1), `MAX_LOSS_PCT` (default 15), `ATR_STOP_MULT` (default 2).
+`RISK_PER_TRADE_PCT` (default 1), `MAX_LOSS_PCT` (default 15), `ATR_STOP_MULT` (default 2.5).
 
 Try it on any ticker first: Actions > **Analyze a stock** > Run workflow (leave Dry run ticked to
 read the report in the log).
 
 If a data source fails, the report says so ("Data gaps") and carries on; the analysis can never
 delay or block the alerts themselves.
+
+### Analysis log (for measuring the scores)
+
+Every analysis is also saved, one line per alert, to `analysis_log.jsonl` on the `monitor-state`
+branch: the alert time, ticker, buyers, signal score and reasons, risk score and flags, the price
+used, stop and targets. Failed analyses are logged too, so the sample stays complete. Download it from
+`https://github.com/<you>/insider-monitor/raw/monitor-state/analysis_log.jsonl`.
+
+At most `ANALYSIS_MAX_PER_RUN` alerts are analysed per run (and only within the run's time budget);
+the rest wait in `analysis_queue.json` and are analysed in the next runs, keeping their original
+alert time. A waiting alert not analysed within 2 days is logged as `expired`. Dry runs write nothing.

@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write   # only used to save state.json to the 'monitor-state' branch
+  contents: write   # only used to save state.json (and the analysis log) to the 'monitor-state' branch
 
 jobs:
   monitor:
@@ -62,6 +62,10 @@ jobs:
           if git ls-remote --exit-code --heads origin monitor-state >/dev/null 2>&1; then
             git fetch -q --depth=1 origin monitor-state
             git show FETCH_HEAD:state.json > state/state.json
+            # analysis queue and log (absent until the analysis has run once)
+            for f in analysis_queue.json analysis_log.jsonl; do
+              if git cat-file -e "FETCH_HEAD:$f" 2>/dev/null; then git show "FETCH_HEAD:$f" > "state/$f"; fi
+            done
             echo "restored state"
           else
             echo "no saved state yet (first run)"
@@ -79,10 +83,13 @@ jobs:
           [ -f state/state.json ] || exit 0
           d=$(mktemp -d)
           cp state/state.json "$d/state.json"
+          for f in analysis_queue.json analysis_log.jsonl; do
+            if [ -f "state/$f" ]; then cp "state/$f" "$d/$f"; fi
+          done
           cd "$d"
           git init -q -b monitor-state
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state.json
+          git add .
           git commit -q -m "state $(date -u +%FT%TZ)"
           git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" monitor-state
