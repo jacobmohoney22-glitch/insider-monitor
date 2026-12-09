@@ -234,3 +234,4 @@ def test_report_record_from_a_real_report():
     json.dumps(rec, default=str)                                                  # must be loggable
     assert rec["conviction_band"] in ("Low", "Moderate", "High") and rec["risk_band"]
     assert rec["price"] and rec["stop"] and rec["targets"]
+    assert rec["verdict"] in ("CLEAN", "MIXED", "RED FLAGS") and rec["checks_total"] == len(rec["checks"]) > 0

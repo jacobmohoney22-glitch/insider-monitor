@@ -14,6 +14,8 @@ from .insiders import (BuyerContext, HistoryStats, buyer_contexts, conviction_ba
 from .levels import Levels, compute_levels
 from .models import Signal
 from .risk import RiskResult, assess, volatility_band
+from .sector import compare, sector_for
+from .verdict import decide, format_verdict
 
 FUND_WORDS = re.compile(r"\b(ETF|FUND|PORTFOLIO|SERIES|TRUST)\b", re.I)
 MAX_8K_READS = 4                          # 8-K documents read per report (about half a second each)
@@ -40,6 +42,7 @@ class Report:
     fundamentals: Fundamentals | None = None
     stats: StockStats | None = None
     spy: StockStats | None = None
+    sector: tuple[str, str, StockStats] | None = None    # (ETF, label, its stats)
     price_provider: str = ""
     events: list[Event] = field(default_factory=list)
     history: HistoryStats | None = None
@@ -143,6 +146,12 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
             spy = guard("market comparison", lambda: src.prices("SPY"))
             if spy and spy[0]:
                 rep.spy = compute_stats(spy[0])
+            sec = sector_for(rep.sic)
+            if sec:
+                got_s = guard("sector comparison", lambda: src.prices(sec[0]))
+                st_s = compute_stats(got_s[0]) if got_s and got_s[0] else None
+                if st_s:
+                    rep.sector = (sec[0], sec[1], st_s)
     if rep.stats is None:
         rep.missing.append("price data")
     f, s = rep.fundamentals, rep.stats
@@ -152,8 +161,11 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
         v = {}
         if f.revenue and f.revenue > 0:
             v["P/S"] = m / f.revenue
-        if f.net_income and f.net_income > 0:
-            v["P/E"] = m / f.net_income
+        ni = f.ni_ttm if f.ni_ttm is not None else f.net_income
+        if ni and ni > 0:
+            v["P/E"] = m / ni
+            if f.share_growth is not None and f.share_growth > 0.15 and f.ni_q and f.ni_q > 0:
+                v["P/E latest qtr x4"] = m / (4 * f.ni_q)
         if f.equity and f.equity > 0:
             v["P/B"] = m / f.equity
         if f.revenue and f.revenue > 0 and f.debt is not None and not rep.financial:
@@ -203,6 +215,16 @@ def _heavy_selling(rep: Report) -> str:
             "Shown for awareness, not scored (insider selling predicts little on its own)")
 
 
+def sector_line(s: StockStats, sector: tuple[str, str, StockStats]) -> str:
+    etf, label, e = sector
+    parts = [f"{n} {pct(a)} vs {pct(b)}" for n, a, b in (("1m", s.ret_1m, e.ret_1m), ("3m", s.ret_3m, e.ret_3m),
+                                                         ("1y", s.ret_1y, e.ret_1y)) if a is not None and b is not None]
+    how = compare(s.ret_1m, e.ret_1m)
+    note = {"with": "moving with its sector", "worse": "falling behind its sector (company-specific?)",
+            "better": "beating its sector"}.get(how, "")
+    return f"Sector ({_e(label)}, {etf}): " + ", ".join(parts) + (f": {note}" if note else "")
+
+
 def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> str:
     sig, f, s, L = rep.signal, rep.fundamentals, rep.stats, []
     L.append(f"\U0001F4CA <b>{_e(label)} · {_e(sig.ticker)}</b> ({_e(rep.name)})")
@@ -210,6 +232,8 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
         n = len({b.cik or b.name for b in sig.buyers})
         L.append(f"Trigger: {n} insider{'s' if n != 1 else ''} bought {usd(sig.total_usd)} "
                  f"({sig.first_date} to {sig.last_date})")
+    L.append("")
+    L.extend(format_verdict(decide(rep), _e))
     if rep.issuer_type == "fund_or_trust":
         L.append("\nThis looks like a fund or trust, not an operating company, so company, valuation "
                  "and risk analysis are skipped. Treat the insider signal with caution.")
@@ -269,7 +293,7 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
             if f.q_rev_yoy is not None:
                 extra.append(f"latest quarter revenue {pct(f.q_rev_yoy)} YoY")
             if f.share_growth is not None:
-                extra.append(f"share count {pct(f.share_growth)} YoY")
+                extra.append(f"share count {pct(f.share_growth)} vs a year ago")
             if extra:
                 L.append("; ".join(extra).capitalize())
         else:
@@ -295,6 +319,8 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
             if rep.spy and rep.spy.ret_1y is not None and s.ret_1y is not None:
                 rr += f" (market 1y {pct(rep.spy.ret_1y)})"
             L.append("Returns: " + rr)
+            if rep.sector:
+                L.append(sector_line(s, rep.sector))
             if s.vol_ann is not None:
                 L.append(f"Volatility: <b>{volatility_band(s.vol_ann)}</b> ({s.vol_ann:.0%} a year, "
                          f"about {s.daily_vol:.1%} on a typical day)")
@@ -309,7 +335,12 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
                 L.append(f"⚠️ One-day move of {s.big_move:.0%} on {s.big_move_date}: check for a split, "
                          "bad data or major news")
             if rep.valuation:
-                L.append("Valuation: " + ", ".join(f"{k} {v:.1f}" for k, v in rep.valuation.items()))
+                names = {"P/E": "P/E (last 12m)" if f and f.ni_ttm is not None else "P/E",
+                         "P/E latest qtr x4": "P/E (latest quarter x4)"}
+                L.append("Valuation: " + ", ".join(f"{names.get(k, k)} {v:.1f}" for k, v in rep.valuation.items()))
+                if "P/E latest qtr x4" in rep.valuation:
+                    L.append("Share count changed a lot this year (merger or offering?), so the 12-month P/E mixes "
+                             "old and new share counts; the latest-quarter figure may be closer")
         else:
             L.append("Price data unavailable this time.")
         # 4 - risk

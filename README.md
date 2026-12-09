@@ -72,12 +72,25 @@ It uses **free data only**: SEC EDGAR (filings, financials, Form 4 history) and 
 (Stooq, with Yahoo as a fallback). It ships **switched off**.
 
 What the report contains
+0. **Checklist** (at the top): one line, `CLEAN`, `MIXED` or `RED FLAGS`, plus six checks marked
+   ✅ / ⚠️ / ⛔: insider buy strength, company risk, today's price vs what the insiders paid, trend
+   (vs the 50-day average), liquidity (dollars traded a day) and volatility (does a normal stop fit
+   `MAX_LOSS_PCT`). `RED FLAGS` = a red-flag filing, a fund/trust, no price, or a price more than 50%
+   from the insiders' (likely a split or bad data). `CLEAN` = buy Moderate/High, risk Low/Moderate, and
+   at most one other warning. `MIXED` = everything else. An extra ℹ️ **Sector** line compares the
+   stock's 1-month move with its sector ETF (KRE for regional banks, XBI biotech, SMH semiconductors,
+   otherwise the matching sector SPDR fund), so you can see whether a drop is company-specific or
+   sector-wide; it is shown and logged but not counted in the checklist yet. This is a summary, **not a buy signal**: on
+   477 past alerts (Nov-Dec 2026) the labels did not separate better from worse 1-7 day trades.
 1. **The buy**: who bought, role, dollars, price, share of their holdings, first buy in 12 months or not,
    open-market buys vs company grants, the company's insider buying/selling over 12 months, and a
    transparent 0-100 signal-strength score.
-2. **Company**: revenue, profit, cash flow, cash vs debt, dilution, recent 8-K events (deals,
+2. **Company**: revenue, profit, cash flow, cash vs debt, share count vs a year ago (catches mergers
+   and offerings), recent 8-K events (deals,
    acquisitions, officer changes, delisting or "don't rely on prior financials" notices).
-3. **Stock**: price, market cap, 52-week range, returns vs the market, trend, volume, valuation ratios.
+3. **Stock**: price, market cap, 52-week range, returns vs the market and vs its sector ETF (1m, 3m, 1y),
+   trend, volume, valuation ratios. P/E uses the last 12 months' profit; when the share count changed a
+   lot this year (a merger or offering), a latest-quarter x4 P/E is shown too.
 4. **Risk**: a named list of flags (thin trading, leverage, cash burn, dilution, red-flag filings...)
    and a score. Funds and ETF trusts are detected and skipped.
 5. **Levels**: a stop-loss and take-profit ladder computed from volatility (ATR) and recent support,
@@ -96,8 +109,8 @@ delay or block the alerts themselves.
 ### Analysis log (for measuring the scores)
 
 Every analysis is also saved, one line per alert, to `analysis_log.jsonl` on the `monitor-state`
-branch: the alert time, ticker, buyers, signal score and reasons, risk score and flags, the price
-used, stop and targets. Failed analyses are logged too, so the sample stays complete. Download it from
+branch: the alert time, ticker, buyers, checklist result and each check, signal score and reasons, risk
+score and flags, the price used, stop and targets. Failed analyses are logged too, so the sample stays complete. Download it from
 `https://github.com/<you>/insider-monitor/raw/monitor-state/analysis_log.jsonl`.
 
 At most `ANALYSIS_MAX_PER_RUN` alerts are analysed per run (and only within the run's time budget);

@@ -44,8 +44,10 @@ def _short(items, n=8):
 
 def report_record(rep) -> dict:
     """The parts of an analysis worth keeping for later scoring against what the stock did."""
+    from stock_analysis.verdict import decide
     conv, risk, lv, st = rep.conviction, rep.risk, rep.levels, rep.stats
     return {
+        **decide(rep).record(),
         "issuer_type": rep.issuer_type, "financial": rep.financial, "market_cap": rep.market_cap,
         "conviction_score": conv[0] if conv else None, "conviction_band": conv[1] if conv else None,
         "conviction_reasons": _short(conv[2] if conv else [], 12),
@@ -58,6 +60,11 @@ def report_record(rep) -> dict:
         "targets": [list(t) for t in lv.targets] if lv else [],
         "size_mult": lv.size_mult if lv else None, "too_volatile": lv.too_volatile if lv else None,
         "time_exit": lv.time_exit if lv else "",
+        "sector_etf": rep.sector[0] if getattr(rep, "sector", None) else None,
+        "sector_ret_1m": rep.sector[2].ret_1m if getattr(rep, "sector", None) else None,
+        "stock_ret_1m": st.ret_1m if st else None,
+        "pe_ttm": (rep.valuation or {}).get("P/E"),
+        "share_growth": rep.fundamentals.share_growth if rep.fundamentals else None,
         "gaps": _short(rep.gaps), "missing": _short(rep.missing),
     }
 
