@@ -14,7 +14,7 @@ def signals_from_alerts(delivered):
     from stock_analysis.models import Buyer, Signal
     best: dict[str, Signal] = {}
     for kind, obj in delivered:
-        purchases = list(obj.purchases) if kind == "cluster" else [obj]
+        purchases = list(obj.purchases) if hasattr(obj, "purchases") else [obj]
         if not purchases:
             continue
         p0 = purchases[0]
@@ -29,7 +29,8 @@ def signals_from_alerts(delivered):
             usd = sum(x.value for x in ps)
             buyers.append(Buyer(name=ps[0].insider, cik=key, role=ps[0].role, shares=shares,
                                 price=(usd / shares if shares and usd else None), usd=usd,
-                                date=max(x.tx_date for x in ps)))
+                                date=max(x.tx_date for x in ps),
+                                rows=tuple((x.tx_date, x.shares, x.price) for x in ps)))
         sig = Signal(ticker=p0.ticker.upper(), issuer_name=p0.issuer_name, cik=p0.issuer_cik,
                      kind=kind, buyers=buyers)
         cur = best.get(sig.ticker)
@@ -64,6 +65,20 @@ def report_record(rep) -> dict:
         "sector_ret_1m": rep.sector[2].ret_1m if getattr(rep, "sector", None) else None,
         "stock_ret_1m": st.ret_1m if st else None,
         "pe_ttm": (rep.valuation or {}).get("P/E"),
+        "p_ffo": (rep.valuation or {}).get("P/FFO"),
+        "window_days": rep.window.days if getattr(rep, "window", None) else None,
+        "window_buyers": len(rep.window.signal.buyers) if getattr(rep, "window", None) else None,
+        "window_usd": rep.window.signal.total_usd if getattr(rep, "window", None) else None,
+        "alert_buyers": len(rep.window.alert.buyers) if getattr(rep, "window", None) else None,
+        "alert_usd": rep.window.alert.total_usd if getattr(rep, "window", None) else None,
+        "sector_broad_etf": rep.sector_broad[0] if getattr(rep, "sector_broad", None) else None,
+        "news_before_buy": [w for _, w in rep.news.events] if getattr(rep, "news", None) else [],
+        "ret_week_before_buy": rep.news.prior_ret if getattr(rep, "news", None) else None,
+        "changes_since_bs": [w for _, w in getattr(rep, "changes", [])],
+        "dividend_cut": bool(rep.fundamentals and rep.fundamentals.dividend_cut),
+        "guidance_cut": bool(getattr(rep, "guidance", None)),
+        "chair_buyers": [n for n, i in (getattr(rep, "roles", {}) or {}).items() if i.chair],
+        "investor_buyers": [n for n, i in (getattr(rep, "roles", {}) or {}).items() if i.investor],
         "share_growth": rep.fundamentals.share_growth if rep.fundamentals else None,
         "gaps": _short(rep.gaps), "missing": _short(rep.missing),
     }
@@ -101,7 +116,8 @@ def _signal_to_dict(sig) -> dict:
 def _signal_from_dict(d):
     from stock_analysis.models import Buyer, Signal
     return Signal(ticker=d["ticker"], issuer_name=d.get("issuer_name", ""), cik=d.get("cik", ""),
-                  kind=d.get("kind", "manual"), buyers=[Buyer(**b) for b in d.get("buyers", [])])
+                  kind=d.get("kind", "manual"),
+                  buyers=[Buyer(**{**b, "rows": tuple(tuple(r) for r in b.get("rows", ()))}) for b in d.get("buyers", [])])
 
 
 def _load_queue(path) -> list[dict]:

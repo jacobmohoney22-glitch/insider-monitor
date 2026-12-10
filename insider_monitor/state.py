@@ -25,6 +25,8 @@ class State:
         self.alerted: dict[str, str] = dict(d.get("alerted", {}))    # alert key -> iso ts
         self.purchases: dict[str, dict] = dict(d.get("purchases", {}))  # uid -> purchase
         self.issuers: dict[str, dict] = dict(d.get("issuers", {}))      # issuer cik -> {fund, why, checked}
+        # one-time upgrade markers (e.g. "large_groups": when added-up large buys were switched on)
+        self.upgrades: dict[str, str] = dict(d.get("upgrades", {}))
 
     @property
     def is_new(self) -> bool:
@@ -50,7 +52,7 @@ class State:
             json.dump({"started": self.started, "seen": self.seen,
                        "alerted": self.alerted, "purchases": self.purchases,
                        "feed_failures": self.feed_failures, "feed_alerted": self.feed_alerted,
-                       "issuers": self.issuers},
+                       "issuers": self.issuers, "upgrades": self.upgrades},
                       f, indent=1, sort_keys=True)
         os.replace(tmp, path)   # atomic: never leaves a half-written file
 

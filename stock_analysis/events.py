@@ -133,13 +133,43 @@ _OFFICERS = (("CEO", re.compile(r"chief executive officer|\bCEO\b", re.I)),
              ("CFO", re.compile(r"chief financial officer|principal financial officer|\bCFO\b", re.I)),
              ("chief accounting officer", re.compile(r"chief accounting officer|principal accounting officer", re.I)),
              ("COO", re.compile(r"chief operating officer|\bCOO\b", re.I)),
-             ("President", re.compile(r"(?<!vice )(?<!vice-)\bpresident\b", re.I)))
-_LEAVE = re.compile(r"\b(resign\w*|terminat\w*|step(ped|s)? down|depart\w*|separat\w*|removed|will not continue)\b", re.I)
+             ("President", re.compile(r"(?<!vice )(?<!vice-)\bpresident\b", re.I)),
+             ("CIO", re.compile(r"chief investment officer|\bCIO\b", re.I)),
+             ("chief development officer", re.compile(r"chief development officer", re.I)),
+             ("chief administrative officer", re.compile(r"chief administrative officer", re.I)),
+             ("general counsel", re.compile(r"general counsel|chief legal officer", re.I)))
+_BOARD = re.compile(r"\b(directors?|boards? of directors|chairman|chairwoman|chair of the board)\b", re.I)
+_LEAVE = re.compile(r"\b(resign\w*|terminat\w*|step(ped|s)? down|stepping down|depart\w*|separat\w*|removed|"
+                    r"will not continue|ceas\w* (to serve|serving)|left the company)\b", re.I)
 _RETIRE = re.compile(r"\bretir\w*", re.I)
-_APPOINT = re.compile(r"\b(appoint\w*|elect(ed|ion)|named|promot\w*|hired)\b", re.I)
-# hypothetical / contract language ("if his employment is terminated, he is entitled to ...")
-_IF = re.compile(r"\b(if|in the event|would|should|entitled|severance|unless|in connection with any)\b", re.I)
+_TRANSITION = re.compile(r"\btransition\w*\s+(from|to)\b|\bwill (move|transition) to\b", re.I)
+_APPOINT = re.compile(r"\b(appoint\w*|elect(ed|ion)|named|promot\w*|hired|join\w*)\b", re.I)
+# hypothetical / contract language ("if his employment is terminated...", "'Good reason' generally includes ...")
+_IF = re.compile(r"\b(if|in the event|would|should|entitled|severance|unless|in connection with any|good reason|"
+                 r"for cause|without cause|generally (includes?|means)|is defined|shall mean|employment agreement provides)\b", re.I)
 _SUDDEN = re.compile(r"effective immediately|with immediate effect", re.I)
+# the item's own title ("Item 5.02 Departure of Directors or Certain Officers; Election of Directors; ...")
+_HEADING = re.compile(r"departure of directors or (certain )?(principal )?officers|item\s*5\.02", re.I)
+KEY_OFFICERS = ("CEO", "CFO")                    # only these leaving is a red flag
+
+
+def _roles_near(x: str, at: int, end: int) -> list[str]:
+    """The officer role(s) a verb at x[at:end] is about: the nearest role after it (within 90 characters,
+    as in 'resigned as Chief Financial Officer'), else the nearest before it (within 110, as in
+    'the Company's CFO, informed the Board of her resignation'). Roles named next to each other
+    ('President and Chief Executive Officer') count together."""
+    hits = []
+    for name, rx in _OFFICERS:
+        for m in rx.finditer(x):
+            hits.append((m.start(), m.end(), name))
+    after = sorted((h for h in hits if 0 <= h[0] - end <= 90), key=lambda h: h[0])
+    before = sorted((h for h in hits if 0 <= at - h[1] <= 110), key=lambda h: -h[1])
+    pick = after or before
+    if not pick:
+        return []
+    first = pick[0]
+    near = [h for h in hits if abs(h[0] - first[0]) <= 35]
+    return list(dict.fromkeys(h[2] for h in sorted(near)))
 
 
 def _sentences(doc: str) -> list[str]:
@@ -165,31 +195,63 @@ def classify_auditor_change(doc: str) -> tuple[str, str] | None:
 
 
 def classify_officer_change(doc: str) -> tuple[str, str] | None:
-    """(label, severity) for an 8-K item 5.02, or None if no officer is named."""
-    leaving, retiring, joining, sudden = [], [], [], False
+    """(label, severity) for an 8-K item 5.02. Only a CEO or CFO leaving is "red"; other departures,
+    retirements, role changes and appointments are "watch". Contract definitions ("good reason"),
+    hypotheticals and biographies of other jobs are ignored, and each verb is tied to the role it is
+    about, so "reports to the Chief Executive Officer" is not read as the CEO leaving."""
+    leaving, retiring, moving, joining, board, sudden = [], [], [], [], [], False
     for x in _sentences(doc):
-        roles = [name for name, rx in _OFFICERS if rx.search(x)]
-        if not roles or re.search(r"\binterim\b", x, re.I) and _APPOINT.search(x):
+        if _IF.search(x) or _HEADING.search(x):
             continue
-        if _IF.search(x):
+        m = _LEAVE.search(x)
+        if m and _TRANSITION.search(x):            # "ceased serving as CIO and transitioned to Advisor"
+            moving += _roles_near(x, m.start(), m.end())[:1]
             continue
-        if _LEAVE.search(x):
-            leaving += roles
-            sudden = sudden or bool(_SUDDEN.search(x))
-        elif _RETIRE.search(x):
-            retiring += roles
-        elif _APPOINT.search(x):
-            joining += roles
-    top = lambda rs: [r for r in ("CEO", "CFO", "chief accounting officer", "COO", "President") if r in rs]
+        if m:
+            roles = _roles_near(x, m.start(), m.end())
+            if roles:
+                leaving += roles
+                sudden = sudden or bool(_SUDDEN.search(x))
+            elif _BOARD.search(x):
+                board.append("left")
+            continue
+        m = _RETIRE.search(x)
+        if m:
+            roles = _roles_near(x, m.start(), m.end())
+            if roles:
+                retiring += roles
+            elif _BOARD.search(x):
+                board.append("retiring")
+            continue
+        m = _TRANSITION.search(x)
+        if m:
+            roles = _roles_near(x, m.start(), m.end())
+            moving += roles[:1]
+            continue
+        m = _APPOINT.search(x)
+        if m and not re.search(r"\binterim\b", x, re.I):
+            roles = _roles_near(x, m.start(), m.end())
+            if roles:
+                joining += roles
+            elif _BOARD.search(x):
+                board.append("joined")
+    order = [name for name, _ in _OFFICERS]
+    top = lambda rs: [r for r in order if r in rs]
     if top(leaving):
         who = " and ".join(top(leaving)[:2])
-        key = {"CEO", "CFO", "chief accounting officer"} & set(leaving)
+        key = set(KEY_OFFICERS) & set(leaving)
         return (f"{who} resigned or was removed" + (" (effective immediately)" if sudden else ""),
                 "red" if key else "watch")
     if top(retiring):
         return f"{' and '.join(top(retiring)[:2])} retiring", "watch"
     if top(joining):
         return f"New {' and '.join(top(joining)[:2])} appointed", "watch"
+    if top(moving):
+        return f"{' and '.join(top(moving)[:2])} moved to another role", "watch"
+    for kind, label in (("left", "Director left the board"), ("retiring", "Director retiring from the board"),
+                        ("joined", "New director joined the board")):
+        if kind in board:
+            return label, "watch"
     return None
 
 

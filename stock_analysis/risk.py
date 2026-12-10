@@ -55,7 +55,7 @@ def _price_damage(s: StockStats) -> tuple[int, str] | None:
 
 def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
            hist: HistoryStats | None, market_cap: float | None,
-           financial: bool = False, missing=()) -> RiskResult:
+           financial: bool = False, missing=(), extra_flags=()) -> RiskResult:
     """Rule-based risk flags. Each flag adds points; the score is transparent, not a forecast.
     Missing inputs make the result 'Incomplete' instead of quietly looking safer.
     (Insider selling is handled in the signal score, so it is not counted again here.)"""
@@ -122,7 +122,12 @@ def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
     if reds:
         flag(min(24, 12 * len(reds)), "Red-flag filings: " + "; ".join(sorted({f"{e.label} ({e.date})" for e in reds})[:3]))
     if any(e.is_offering and e.severity == "watch" for e in events):
-        flag(5, "Recent offering / shelf filing: possible new share issuance")
+        if any(e.form in ("8-K 2.03", "8-K 3.02") for e in events):
+            flag(8, "Shelf / offering on file plus recent new debt or share sales: more stock issuance likely (dilution)")
+        else:
+            flag(5, "Recent offering / shelf filing: possible new share issuance")
+    for p, text in extra_flags:                     # deals since the balance sheet, dividend cut, guidance cut
+        flag(p, text)
     score = min(100, sum(p for p, _ in flags))
     overrides = sorted({f"{e.label} ({e.date})" for e in events if e.override})
     missing = list(missing)

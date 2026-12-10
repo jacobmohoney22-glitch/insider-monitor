@@ -21,6 +21,16 @@ DEBT_CUR = ["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurren
 SHORT_BORROW = ["ShortTermBorrowings", "CommercialPaper"]
 SHORT_INV = ["ShortTermInvestments", "MarketableSecuritiesCurrent", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"]
 WASO = ["WeightedAverageNumberOfSharesOutstandingBasic", "WeightedAverageNumberOfDilutedSharesOutstanding"]
+# for REIT funds from operations (FFO = profit + real-estate depreciation/amortization - property-sale gains + impairments)
+DA = ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization", "DepreciationAmortizationAndAccretionNet",
+      "RealEstateDepreciationAndAmortization"]
+DEP_ONLY = ["Depreciation"]
+AMORT_ONLY = ["AdjustmentForAmortization", "AmortizationOfIntangibleAssets"]
+PROPERTY_GAINS = ["GainLossOnSaleOfProperties", "GainsLossesOnSalesOfInvestmentRealEstate", "GainLossOnSaleOfRealEstateInvestmentProperty",
+                  "GainLossOnDispositionOfAssets1", "GainLossOnSaleOfPropertyPlantEquipment", "GainLossOnDispositionOfAssets"]
+RE_IMPAIR = ["ImpairmentOfRealEstate", "ImpairmentOfLongLivedAssetsHeldForUse", "ImpairmentOfLongLivedAssetsToBeDisposedOf",
+             "AssetImpairmentCharges"]
+DPS = ["CommonStockDividendsPerShareDeclared", "CommonStockDividendsPerShareCashPaid"]
 
 
 def _entries(facts: dict, tag: str, unit: str, taxonomy: str = "us-gaap") -> list[dict]:
@@ -140,28 +150,64 @@ def shares_year_ago(facts: dict, latest_end: str) -> float | None:
     return float(best["val"]) if best else None
 
 
-def ttm(facts: dict, tags: list[str]) -> tuple[float, str] | None:
-    """Last-12-months total: latest fiscal year + this year's year-to-date - last year's year-to-date.
-    Falls back to the latest fiscal year when no newer 10-Q is on file."""
-    fy = annual(facts, tags)
+def _ttm_one(facts: dict, tag: str) -> tuple[float, str] | None:
+    fy = annual(facts, [tag])
     if not fy:
-        return None
+        # tag only used in 10-Qs so far (a company switched tags this year): best available is the
+        # year-to-date figure of the latest 10-Q (it misses at most the last quarter of last year)
+        q = [e for e in _entries(facts, tag, "USD") if "start" in e and str(e.get("form", "")).startswith("10-Q")
+             and 80 <= _days(e["start"], e["end"]) <= 280]
+        if not q:
+            return None
+        end = max(e["end"] for e in q)
+        e = max((x for x in q if x["end"] == end), key=lambda x: (_days(x["start"], x["end"]), x.get("filed", "")))
+        return float(e["val"]), e["end"]
     base = fy[0]
+    ytd = [e for e in _entries(facts, tag, "USD")
+           if "start" in e and str(e.get("form", "")).startswith("10-Q") and e["end"] > base["end"]
+           and 0 < _days(base["end"], e["start"]) <= 10]
+    if not ytd:
+        return float(base["val"]), base["end"]
+    cur = max(ytd, key=lambda e: (e["end"], e.get("filed", "")))
+    span = _days(cur["start"], cur["end"])
+    prior = [e for e in _entries(facts, tag, "USD")
+             if "start" in e and abs(_days(e["end"], cur["end"]) - 365) <= 20
+             and abs(_days(e["start"], e["end"]) - span) <= 15]
+    if not prior:
+        return float(base["val"]), base["end"]
+    p = max(prior, key=lambda e: e.get("filed", ""))
+    return float(base["val"]) + float(cur["val"]) - float(p["val"]), cur["end"]
+
+
+def ttm(facts: dict, tags: list[str]) -> tuple[float, str] | None:
+    """Last-12-months total: latest fiscal year + this year's year-to-date - last year's year-to-date,
+    all from ONE tag (companies switch tags, e.g. NetIncomeLoss -> ProfitLoss; the freshest wins).
+    Falls back to the latest fiscal year when no newer 10-Q is on file."""
+    best = None
     for tag in tags:
-        ytd = [e for e in _entries(facts, tag, "USD")
-               if "start" in e and str(e.get("form", "")).startswith("10-Q") and e["end"] > base["end"]
-               and 0 < _days(base["end"], e["start"]) <= 10]
-        if not ytd:
+        got = _ttm_one(facts, tag)
+        if got and (best is None or got[1] > best[1]):
+            best = got
+    return best
+
+
+def dividend_cut(facts: dict, drop: float = 0.20) -> tuple[float, float, str] | None:
+    """(old, new, quarter end) when the latest quarterly dividend per share is at least 20% below the
+    highest of the four quarters before it."""
+    for tag in DPS:
+        qs: dict[str, float] = {}
+        for e in _entries(facts, tag, "USD/shares"):
+            if "start" in e and 80 <= _days(e["start"], e["end"]) <= 100:
+                qs[e["end"]] = float(e["val"])
+        ends = sorted(qs)
+        if len(ends) < 2:
             continue
-        cur = max(ytd, key=lambda e: (e["end"], e.get("filed", "")))
-        span = _days(cur["start"], cur["end"])
-        prior = [e for e in _entries(facts, tag, "USD")
-                 if "start" in e and abs(_days(e["end"], cur["end"]) - 365) <= 20
-                 and abs(_days(e["start"], e["end"]) - span) <= 15]
-        if prior:
-            p = max(prior, key=lambda e: e.get("filed", ""))
-            return float(base["val"]) + float(cur["val"]) - float(p["val"]), cur["end"]
-    return float(base["val"]), base["end"]
+        last = ends[-1]
+        before = [qs[x] for x in ends[:-1] if 0 < _days(x, last) <= 370]
+        if before and max(before) > 0 and qs[last] <= (1 - drop) * max(before):
+            return max(before), qs[last], last
+        return None
+    return None
 
 
 def latest_quarter(facts: dict, tags: list[str]) -> tuple[float, str] | None:
@@ -203,6 +249,9 @@ class Fundamentals:
     ttm_end: str | None = None
     ni_q: float | None = None               # net income, latest quarter
     ni_q_end: str | None = None
+    ffo_ttm: float | None = None            # REIT funds from operations, last 12 months (estimated)
+    gains_ttm: float | None = None          # property-sale gains inside net income, last 12 months
+    dividend_cut: tuple[float, float, str] | None = None   # (old, new quarterly dividend, quarter end)
 
     @property
     def rev_growth(self):
@@ -279,6 +328,19 @@ def extract_fundamentals(facts: dict | None) -> Fundamentals | None:
     q = quarter_yoy(facts, REV)
     if q:
         f.q_end, f.q_rev_yoy = q
+    if f.ni_ttm is not None:
+        # only figures for the same 12 months as the profit figure (a tag last used years ago is ignored)
+        fresh = lambda got: got if got and abs(_days(got[1], f.ttm_end)) <= 100 else None
+        g = fresh(ttm(facts, PROPERTY_GAINS))
+        f.gains_ttm = g[0] if g else None
+        da = fresh(ttm(facts, DA))
+        if da is None:
+            dep, amo = fresh(ttm(facts, DEP_ONLY)), fresh(ttm(facts, AMORT_ONLY))
+            da = (dep[0] + (amo[0] if amo else 0.0), dep[1]) if dep else None
+        if da is not None:
+            imp = fresh(ttm(facts, RE_IMPAIR))
+            f.ffo_ttm = f.ni_ttm + da[0] - (f.gains_ttm or 0.0) + (imp[0] if imp else 0.0)
+    f.dividend_cut = dividend_cut(facts)
     if f.revenue is None and f.assets is None and f.net_income is None:
         return None
     return f

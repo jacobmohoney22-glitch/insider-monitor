@@ -4,7 +4,8 @@ The summary is a plain rule over the checks below, not a new score and not a pre
   RED FLAGS  any blocking problem (a red-flag filing that forces High risk, a fund or trust,
              no usable price, or a price that doesn't match the insiders' price)
   CLEAN      the insider buy is Moderate or High, company risk is Low or Moderate,
-             and at most one of the other checks is a warning
+             and at most one of the other checks is a warning (entry price, trend, liquidity,
+             volatility, timing vs company news, company changes since the last report)
   MIXED      everything else
 A sector line (the stock's 1-month move vs its sector ETF) is shown and logged but not counted yet.
 It is deliberately not called a buy signal: on 477 past alerts (Nov-Dec 2026) these labels did not
@@ -93,7 +94,8 @@ def decide(rep) -> Verdict:
 
     if rep.issuer_type != "fund_or_trust":
         # 3. the price you'd pay vs the insiders' price
-        bp = insider_price(sig)
+        w = getattr(rep, "window", None)
+        bp = insider_price(w.alert if w is not None and w.alert is not None else sig)   # the buys in this alert
         if s is None:
             checks.append(Check("Entry price", STOP, "no usable price data"))
         elif bp:
@@ -122,7 +124,39 @@ def decide(rep) -> Verdict:
                                     f"normal stop is {lv.stop_pct:.0%}"
                                     + (", wider than your max loss" if lv.too_volatile else "")))
 
-    # 7. sector: shown for context and logged so it can be tested; not part of the call yet
+    if rep.issuer_type != "fund_or_trust":
+        # 7. timing: did the insiders buy after company news the market had already reacted to?
+        news = getattr(rep, "news", None)
+        if news is not None:
+            move = f"; stock {news.prior_ret:+.0%} in the 5 trading days before" if news.prior_ret is not None else ""
+            if news.events:
+                what = ", ".join(f"{w} ({d})" for d, w in news.events[:2])
+                ran = news.prior_ret is not None and news.prior_ret >= 0.08
+                if news.deal_news or ran:
+                    checks.append(Check("Timing", WARN, f"bought after news: {what}{move}"))
+                else:
+                    checks.append(Check("Timing", OK, f"bought after {what} (a normal trading window){move}"))
+            else:
+                checks.append(Check("Timing", OK, f"no company news in the 10 days before the buy{move}"))
+        # 8. company in transition: deals or new debt since the balance sheet, dividend cut, guidance cut
+        found = []
+        f = getattr(rep, "fundamentals", None)
+        changes = getattr(rep, "changes", None) or []
+        if changes:
+            kinds = sorted({w for _, w in changes})
+            found.append(f"{' and '.join(kinds)} since the {f.bs_date} balance sheet (STALE)")
+        if f is not None and getattr(f, "dividend_cut", None):
+            old, new, _ = f.dividend_cut
+            found.append(f"dividend cut ${old:,.2f} → ${new:,.2f}/qtr")
+        if getattr(rep, "guidance", None):
+            found.append(f"guidance withdrawn or lowered ({rep.guidance[0]})")
+        if r is not None and any("more stock issuance likely" in t for _, t in r.flags):
+            found.append("shelf + new debt: dilution risk")
+        if f is not None or found:
+            checks.append(Check("Company changes", WARN if found else OK,
+                                "; ".join(found) if found else "no deals, new debt, dividend cut or guidance cut since the last report"))
+
+    # 9. sector: shown for context and logged so it can be tested; not part of the call yet
     if s is not None and getattr(rep, "sector", None):
         from .sector import compare
         etf, label, e = rep.sector

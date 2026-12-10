@@ -253,7 +253,9 @@ def test_crowded_report_fits_telegram():
                      form4=[("2026-11-05", "A-1"), ("2026-11-06", "A-2")])
     rep = analyze(full_world(subs=subs, report_text=doc), buyer_signal(), acfg(account_size=100_000), TODAY)
     text = format_report(rep)
-    assert len(text) <= 3900 and "Risk: High (override)" in text
+    from insider_monitor.notify import split_message
+    assert len(text) <= 7600 and "Risk: High (override)" in text
+    assert all(len(c) <= 4096 for c in split_message(text))          # arrives as at most two messages
 
 
 # ================= display follow-ups =================
@@ -320,7 +322,17 @@ def test_classify_auditor_change(doc, expect):
     ("<p>Kim Park resigned as Chief Operating Officer to pursue other opportunities.</p>",
      ("COO resigned or was removed", "watch")),
     ("<p>Tom Brown, Vice President of Sales, resigned from the Company.</p>", None),                 # not a top officer
-    ("<p>The Board elected Pat Smith as a director of the Company.</p>", None)])                     # director only
+    ("<p>The Board elected Pat Smith as a director of the Company.</p>", ("New director joined the board", "watch")),
+    # contract definitions and "reports to the CEO" are not the CEO leaving (XRN, July/Aug 2026)
+    ("<p>“Good reason” generally includes a material diminution in the executive’s title, authority or duties, "
+     "or any requirement to report to anyone other than the Chief Executive Officer, and the executive may resign.</p>", None),
+    ("<p>Effective August 3, 2026, Alfonzo Leon ceased serving as Chief Investment Officer of the Company and "
+     "transitioned to the role of Strategic Advisor, in which capacity he reports to the Company’s Chief Executive "
+     "Officer.</p>", ("CIO moved to another role", "watch")),
+    ("<p>Zeiller previously served as Chief Executive Officer of Silverstone Senior Living.</p><p>Aaron Roseth was "
+     "appointed as Chief Operating Officer of the Company.</p>", ("New COO appointed", "watch")),
+    ("<p>Mr. O’Brien informed the Board of his decision to retire from the Boards of Directors effective December 31, "
+     "2026.</p>", ("Director retiring from the board", "watch"))])
 def test_classify_officer_change(doc, expect):
     assert classify_officer_change(doc) == expect
 

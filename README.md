@@ -14,8 +14,13 @@ Every run (about every 10 minutes during filing hours):
 1. Read EDGAR's "latest Form 4 filings" feed (up to 3 pages), skipping filings already handled.
 2. Download each new filing's raw XML and keep only open-market purchases (code `P`).
 3. Look back `WINDOW_DAYS` and flag companies with `MIN_INSIDERS`+ *distinct* insiders and at
-   least `MIN_CLUSTER_VALUE` combined. Jointly filed forms count as one insider.
-4. Alert once per cluster. If another insider joins later, you get an updated alert.
+   least `MIN_CLUSTER_VALUE` combined. Jointly filed forms count as one insider. `MIN_PRICE` (default
+   $1) is judged per company: a stock trading around $1 counts all its buys, including rows at $0.99.
+4. Alert once per cluster. If another insider joins later, you get an updated alert. A cluster that
+   only *shrinks* (an old buy ages out of the window) is not news and is not re-sent.
+   Large buys add up each insider's rows in the window (a $300K buy split into two $150K rows is one
+   large buy); a later alert for the same person needs another `LARGE_BUY_USD` of new buying.
+   Alerts list every row and a combined line per insider.
 5. Save state to a `monitor-state` branch (single force-pushed commit) so nothing repeats.
 
 The first run only builds a baseline and sends "monitor started"; alerts begin on run two.
@@ -72,32 +77,54 @@ It uses **free data only**: SEC EDGAR (filings, financials, Form 4 history) and 
 (Stooq, with Yahoo as a fallback). It ships **switched off**.
 
 What the report contains
-0. **Checklist** (at the top): one line, `CLEAN`, `MIXED` or `RED FLAGS`, plus six checks marked
+0. **Checklist** (at the top): one line, `CLEAN`, `MIXED` or `RED FLAGS`, plus eight checks marked
    ✅ / ⚠️ / ⛔: insider buy strength, company risk, today's price vs what the insiders paid, trend
-   (vs the 50-day average), liquidity (dollars traded a day) and volatility (does a normal stop fit
-   `MAX_LOSS_PCT`). `RED FLAGS` = a red-flag filing, a fund/trust, no price, or a price more than 50%
+   (vs the 50-day average), liquidity (dollars traded a day), volatility (does a normal stop fit
+   `MAX_LOSS_PCT`), **timing** (company 8-K news in the 10 days before the buy and the stock's move over
+   the 5 trading days before it; earnings alone with a small move is a normal trading window) and
+   **company changes** (acquisitions or new debt since the last balance sheet, a dividend cut in the
+   past year, guidance withdrawn or lowered in a press release, a shelf filing plus new debt). `RED FLAGS` = a red-flag filing, a fund/trust, no price, or a price more than 50%
    from the insiders' (likely a split or bad data). `CLEAN` = buy Moderate/High, risk Low/Moderate, and
    at most one other warning. `MIXED` = everything else. An extra ℹ️ **Sector** line compares the
-   stock's 1-month move with its sector ETF (KRE for regional banks, XBI biotech, SMH semiconductors,
-   otherwise the matching sector SPDR fund), so you can see whether a drop is company-specific or
-   sector-wide; it is shown and logged but not counted in the checklist yet. This is a summary, **not a buy signal**: on
+   stock's 1-month move with its closest benchmark: an industry ETF (KRE regional banks, XBI biotech,
+   SMH chips, IGV software, XOP/OIH oil, KIE insurers, ...) or, for REITs, an equal-weighted group of
+   peers of the same kind (healthcare, industrial, office, apartments, retail, net lease, storage, hotels,
+   data centers; read from the latest 10-Q/10-K). The broad sector SPDR fund is shown as a second line in
+   the Stock section. It is shown and logged but not counted in the checklist yet. This is a summary, **not a buy signal**: on
    477 past alerts (Nov-Dec 2026) the labels did not separate better from worse 1-7 day trades.
-1. **The buy**: who bought, role, dollars, price, share of their holdings, first buy in 12 months or not,
+1. **The buy**: built from **every open-market buy at the company in the last `ANALYSIS_WINDOW_DAYS`
+   (default 30)**, read from the company's Form 4 history, not only the filings that triggered the alert.
+   Buyers are split into "New in this alert" and "Earlier in the last 30 days" (already reported, or
+   outside the alert rules), each insider shows a running total across filings, and a Trend line counts
+   the buys ("9 buys by 5 insiders in 27 days", "buying is speeding up", "started after a 12% drop").
+   The score uses the whole window (number of buyers, total dollars, most senior role). The alert itself
+   still only goes out for new buys. Who bought, role, dollars, price, share of their holdings, first buy in 12 months or not,
    open-market buys vs company grants, the company's insider buying/selling over 12 months, and a
-   transparent 0-100 signal-strength score.
+   transparent 0-100 signal-strength score. Roles are weighted separately (CEO, CFO, chairman +20;
+   COO/CIO/president +15; other officers and directors +10). Form 4s often call a chairman just
+   "Director", so recent press releases (8-K exhibit 99) are read for "Chairman", and for board seats
+   that came with an investment deal (shown as a note: that buyer may represent a major investor).
+   **Routine buyers** (3+ earlier buys in 12 months, each adding under 1% to holdings) lose 10 points.
+   A 📰 line shows company news in the 10 days before the buy.
 2. **Company**: revenue, profit, cash flow, cash vs debt, share count vs a year ago (catches mergers
-   and offerings), recent 8-K events (deals,
-   acquisitions, officer changes, delisting or "don't rely on prior financials" notices).
+   and offerings), profit over the last 12 months, recent 8-K events (deals, acquisitions, delisting or
+   "don't rely on prior financials" notices). Officer-change 8-Ks (item 5.02) are read: only a CEO or
+   CFO leaving is a red flag; appointments, role changes, retirements and board changes are labelled as
+   such, and contract wording ("good reason" definitions) is ignored. When an acquisition or new debt
+   was filed after the latest balance sheet, those figures are marked **STALE**. Dividend cuts and
+   withdrawn guidance are shown.
 3. **Stock**: price, market cap, 52-week range, returns vs the market and vs its sector ETF (1m, 3m, 1y),
    trend, volume, valuation ratios. P/E uses the last 12 months' profit; when the share count changed a
-   lot this year (a merger or offering), a latest-quarter x4 P/E is shown too.
+   lot this year (a merger or offering), the latest-quarter x4 P/E is shown first. **REITs** show
+   P/FFO instead of P/E (FFO estimated from SEC data: profit + depreciation/amortization - property-sale
+   gains + impairments), with a warning when profit is mostly property-sale gains.
 4. **Risk**: a named list of flags (thin trading, leverage, cash burn, dilution, red-flag filings...)
    and a score. Funds and ETF trusts are detected and skipped.
 5. **Levels**: a stop-loss and take-profit ladder computed from volatility (ATR) and recent support,
    plus a risk-budget multiplier. These are mechanical risk-management levels, **not forecasts or advice**.
 
 Turn it on: repository variable `ANALYSIS_ENABLED` = `true`.
-Optional variables: `ANALYSIS_MAX_PER_RUN` (default 3), `ACCOUNT_SIZE` (enables share counts),
+Optional variables: `ANALYSIS_WINDOW_DAYS` (default 30), `ANALYSIS_MAX_PER_RUN` (default 3), `ACCOUNT_SIZE` (enables share counts),
 `RISK_PER_TRADE_PCT` (default 1), `MAX_LOSS_PCT` (default 15), `ATR_STOP_MULT` (default 2.5).
 
 Try it on any ticker first: Actions > **Analyze a stock** > Run workflow (leave Dry run ticked to

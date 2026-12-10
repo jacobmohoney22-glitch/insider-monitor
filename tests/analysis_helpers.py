@@ -124,6 +124,7 @@ class FakeSources:
         self.spy = make_bars(seed=9, step=0.05) if spy == "default" else spy
         self.form4, self.cik, self.fail = form4 or {}, cik, set(fail)
         self.report_text = report_text
+        self.press: dict = {}
 
     def _maybe(self, what):
         if what in self.fail:
@@ -149,7 +150,14 @@ class FakeSources:
 
     def filing_text(self, cik, acc, fname):
         self._maybe("report")
-        return self.report_text
+        return self.press.get((acc, fname), self.report_text)
+
+    def filing_index(self, cik, acc):
+        """File names in a filing: press releases registered with add_press()."""
+        return [name for (a, name) in self.press if a == acc]
+
+    def add_press(self, acc, name, html):
+        self.press[(acc, name)] = html
 
     def prices(self, sym):
         self._maybe("prices")

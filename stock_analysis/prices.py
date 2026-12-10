@@ -50,9 +50,12 @@ def parse_yahoo_chart(payload: dict) -> list[Bar]:
     return sorted(bars, key=lambda b: b.date)
 
 
-def fetch_prices(http, symbol: str, min_bars: int = 30) -> tuple[list[Bar], str, list[str]]:
-    """Try free providers in order. Returns (bars, provider_used, notes_about_failures)."""
+def fetch_prices(http, symbol: str, min_bars: int = 30, skip: set | None = None) -> tuple[list[Bar], str, list[str]]:
+    """Try free providers in order. Returns (bars, provider_used, notes_about_failures).
+    `skip` (shared across one analysis) remembers providers that blocked us, so the peer and sector
+    look-ups don't pay for the same refusal again."""
     notes: list[str] = []
+    skip = skip if skip is not None else set()
     s = symbol.upper().replace(".", "-")
     providers = [
         ("stooq", f"https://stooq.com/q/d/l/?s={s.lower()}.us&i=d", lambda r: parse_stooq_csv(r.text)),
@@ -60,6 +63,9 @@ def fetch_prices(http, symbol: str, min_bars: int = 30) -> tuple[list[Bar], str,
          lambda r: parse_yahoo_chart(r.json())),
     ]
     for name, url, parse in providers:
+        if name in skip:
+            notes.append(f"{name}: skipped (blocked earlier in this run)")
+            continue
         try:
             resp = http.get(url)
             if resp.status_code != 200:
@@ -71,6 +77,9 @@ def fetch_prices(http, symbol: str, min_bars: int = 30) -> tuple[list[Bar], str,
             notes.append(f"{name}: only {len(bars)} bars")
         except ProviderBlocked as e:
             notes.append(f"{name}: blocked ({e})")
+            skip.add(name)
         except (requests.RequestException, ValueError) as e:
             notes.append(f"{name}: {type(e).__name__}")
+            if isinstance(e, (requests.ConnectionError, requests.Timeout)):
+                skip.add(name)                       # unreachable: don't wait on it again for the peers
     return [], "", notes

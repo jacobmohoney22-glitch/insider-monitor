@@ -14,11 +14,16 @@ from .insiders import (BuyerContext, HistoryStats, buyer_contexts, conviction_ba
 from .levels import Levels, compute_levels
 from .models import Signal
 from .risk import RiskResult, assess, volatility_band
-from .sector import compare, sector_for
+from .context import (PRESS_ITEMS, NewsCheck, RoleInfo, changes_since, describe_changes, find_roles,
+                      guidance_change, news_before, reit_type, text_of)
+from .sector import compare, sector_for, sub_industry
 from .verdict import decide, format_verdict
+from .window import Window, build_window, trend_note
 
 FUND_WORDS = re.compile(r"\b(ETF|FUND|PORTFOLIO|SERIES|TRUST)\b", re.I)
 MAX_8K_READS = 4                          # 8-K documents read per report (about half a second each)
+MAX_PRESS_FILINGS = 8                     # recent 8-Ks whose file list is checked for press releases (exhibit 99)
+MAX_PRESS_DOCS = 5                        # press releases read per report
 STALE_DAYS = 7                            # price data older than this (calendar days) is not used
 
 
@@ -42,7 +47,15 @@ class Report:
     fundamentals: Fundamentals | None = None
     stats: StockStats | None = None
     spy: StockStats | None = None
-    sector: tuple[str, str, StockStats] | None = None    # (ETF, label, its stats)
+    sector: tuple[str, str, StockStats] | None = None    # closest benchmark: (ETF or peer list, label, stats)
+    sector_broad: tuple[str, str, StockStats] | None = None   # the broad sector fund, when the above is narrower
+    bars: list = field(default_factory=list, repr=False)
+    roles: dict = field(default_factory=dict)            # buyer name -> RoleInfo (chairman? investor-linked?)
+    news: NewsCheck | None = None                        # company news in the 10 days before the buy
+    changes: list = field(default_factory=list)          # (date, what) deals / new debt since the balance sheet
+    guidance: tuple[str, str] | None = None              # (date, sentence) guidance withdrawn or lowered
+    reit_kind: str | None = None
+    window: Window | None = None                         # every open-market buy in the look-back window
     price_provider: str = ""
     events: list[Event] = field(default_factory=list)
     history: HistoryStats | None = None
@@ -93,13 +106,20 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
         src, cik, subs, today, acfg.history_months, acfg.history_cap), ([], 0, 0, None))
     rep.history = summarize(trades, today, listed, failed, covered)
     if signal.buyers:
+        h = rep.history
+        rep.window = build_window(signal, trades, today, acfg.window_days,
+                                  history_ok=bool(h and h.filings and h.failed < h.filings))
+        signal = rep.signal = rep.window.signal          # score and show the whole window, not just this alert
         rep.contexts = buyer_contexts(signal, trades)
-        score, why = score_signal(signal, rep.contexts, rep.history, rep.events)
-        if rep.issuer_type == "fund_or_trust":
-            why.append("note: issuer looks like a fund/trust, not an operating company")
-        rep.conviction = (score, conviction_band(score), why)
     if rep.issuer_type == "fund_or_trust":
+        if signal.buyers:
+            score, why = score_signal(signal, rep.contexts, rep.history, rep.events)
+            why.append("note: issuer looks like a fund/trust, not an operating company")
+            rep.conviction = (score, conviction_band(score), why)
         return rep                                  # no company analysis for funds
+    docs: list[tuple[str, str]] = []                # (filing date, plain text) read for roles and guidance
+    press: list[tuple[str, str]] = []
+    report_text = ""
 
     # --- stage 2: going-concern check on the latest 10-K / 10-Q ------------------------
     if subs:
@@ -111,6 +131,8 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
             if doc is None:
                 rep.missing.append("going-concern check (latest report could not be read)")
             else:
+                report_text = text_of(doc)
+                docs.append((lr[0], report_text))
                 sentence = going_concern_sentence(doc)
                 if sentence:
                     rep.going_concern = sentence[:240]
@@ -127,6 +149,33 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
                     e = refine_event(e, texts[e.accession])
             refined.append(e)
         rep.events = refined
+        when = {e.accession: e.date for e in rep.events}
+        docs += [(when.get(a, ""), text_of(x)) for a, x in texts.items() if x]
+        # press releases (exhibit 99) of recent 8-Ks: chairman titles, investor links, guidance
+        rec = subs.get("filings", {}).get("recent", {})
+        cutoff = (today - timedelta(days=180)).isoformat()
+        rows = sorted(((d, a) for d, f_, it, a in zip(rec.get("filingDate", []), rec.get("form", []),
+                                                      rec.get("items", []), rec.get("accessionNumber", []))
+                       if f_ == "8-K" and d >= cutoff and set(str(it).replace(" ", "").split(",")) & PRESS_ITEMS),
+                      reverse=True)[:MAX_PRESS_FILINGS]
+        for d, acc in rows:
+            if len(press) >= MAX_PRESS_DOCS:
+                break
+            names = guard("press-release list", lambda acc=acc: src.filing_index(cik, acc)) or []
+            for name in names:
+                low = name.lower()
+                if len(press) < MAX_PRESS_DOCS and re.search(r"ex-?99", low) and low.endswith((".htm", ".html")):
+                    x = guard("press release", lambda acc=acc, name=name: src.filing_text(cik, acc, name))
+                    if x:
+                        press.append((d, text_of(x)))
+        docs += press
+    rep.roles = {b.name: find_roles(b.name, docs) for b in signal.buyers}
+    rep.guidance = guidance_change(press)
+    if rep.sic == "6798":
+        rep.reit_kind = reit_type(report_text)
+    if signal.buyers:
+        score, why = score_signal(signal, rep.contexts, rep.history, rep.events, rep.roles)
+        rep.conviction = (score, conviction_band(score), why)
     if rep.fundamentals is None:
         rep.missing.append("financial statements")
 
@@ -137,6 +186,7 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
         if bars:
             rep.stats, rep.price_provider = compute_stats(bars), provider
             rep.price_notes = list(notes)
+            rep.bars = bars
         else:
             rep.gaps.append("price history: " + ("; ".join(notes) or "no data"))
         if rep.stats and rep.stats.price_date < (today - timedelta(days=STALE_DAYS)).isoformat():
@@ -146,15 +196,33 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
             spy = guard("market comparison", lambda: src.prices("SPY"))
             if spy and spy[0]:
                 rep.spy = compute_stats(spy[0])
-            sec = sector_for(rep.sic)
-            if sec:
-                got_s = guard("sector comparison", lambda: src.prices(sec[0]))
-                st_s = compute_stats(got_s[0]) if got_s and got_s[0] else None
+            def bench(symbols):
+                stats = []
+                for sym in symbols:
+                    got_s = guard("sector comparison", lambda sym=sym: src.prices(sym))
+                    if got_s and got_s[0]:
+                        stats.append(compute_stats(got_s[0]))
+                return average_stats(stats)
+            sub = sub_industry(rep.sic, rep.reit_kind, signal.ticker)
+            broad = sector_for(rep.sic)
+            if sub:
+                st_s = bench(sub[2])
                 if st_s:
-                    rep.sector = (sec[0], sec[1], st_s)
+                    rep.sector = (sub[0], sub[1], st_s)
+            if broad and (not sub or broad[0] != sub[0]):
+                st_b = bench([broad[0]])
+                if st_b:
+                    if rep.sector:
+                        rep.sector_broad = (broad[0], broad[1], st_b)
+                    else:
+                        rep.sector = (broad[0], broad[1], st_b)
+        first_new = rep.window.alert.first_date if rep.window else signal.first_date
+        rep.news = news_before(subs, first_new, rep.bars) if signal.buyers else None
     if rep.stats is None:
         rep.missing.append("price data")
     f, s = rep.fundamentals, rep.stats
+    if f:
+        rep.changes = changes_since(subs, f.bs_date, today)
     if f and s and f.shares:
         rep.market_cap = s.price * f.shares
         m = rep.market_cap
@@ -162,10 +230,15 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
         if f.revenue and f.revenue > 0:
             v["P/S"] = m / f.revenue
         ni = f.ni_ttm if f.ni_ttm is not None else f.net_income
-        if ni and ni > 0:
-            v["P/E"] = m / ni
-            if f.share_growth is not None and f.share_growth > 0.15 and f.ni_q and f.ni_q > 0:
-                v["P/E latest qtr x4"] = m / (4 * f.ni_q)
+        if rep.sic == "6798" and rep.reit_kind != "mortgage":
+            # REITs: price / funds from operations, not P/E (profit swings with depreciation and property sales)
+            if f.ffo_ttm and f.ffo_ttm > 0:
+                v["P/FFO"] = m / f.ffo_ttm
+        else:
+            if ni and ni > 0 and f.share_growth is not None and f.share_growth > 0.15 and f.ni_q and f.ni_q > 0:
+                v["P/E latest qtr x4"] = m / (4 * f.ni_q)        # post-merger / post-offering run rate first
+            if ni and ni > 0:
+                v["P/E"] = m / ni
         if f.equity and f.equity > 0:
             v["P/B"] = m / f.equity
         if f.revenue and f.revenue > 0 and f.debt is not None and not rep.financial:
@@ -173,11 +246,45 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
         rep.valuation = v
 
     # --- stage 4 + 5: risk and levels --------------------------------------------------
-    rep.risk = assess(f, s, rep.events, rep.history, rep.market_cap, financial=rep.financial, missing=rep.missing)
+    rep.risk = assess(f, s, rep.events, rep.history, rep.market_cap, financial=rep.financial, missing=rep.missing,
+                      extra_flags=context_flags(rep))
     if s:
         band = rep.conviction[1] if rep.conviction else "Moderate"
         rep.levels = compute_levels(s, band, rep.risk.band, acfg)
     return rep
+
+
+@dataclass
+class AvgStats:
+    """Equal-weighted returns of a peer group (or one ETF)."""
+    ret_1m: float | None
+    ret_3m: float | None
+    ret_1y: float | None
+    n: int = 1
+
+
+def average_stats(stats: list) -> AvgStats | None:
+    if not stats:
+        return None
+    def avg(attr):
+        xs = [getattr(x, attr) for x in stats if getattr(x, attr) is not None]
+        return sum(xs) / len(xs) if xs else None
+    return AvgStats(avg("ret_1m"), avg("ret_3m"), avg("ret_1y"), len(stats))
+
+
+def context_flags(rep: Report) -> list[tuple[int, str]]:
+    """Risk flags from what changed recently: deals/new debt since the balance sheet, dividend cut, guidance cut."""
+    out = []
+    f = rep.fundamentals
+    if rep.changes and f:
+        out.append((6, f"Big changes since the {f.bs_date} balance sheet: {describe_changes(rep.changes)}. "
+                       "Debt, equity and leverage shown are STALE"))
+    if f and f.dividend_cut:
+        old, new, end = f.dividend_cut
+        out.append((6, f"Dividend cut: ${new:,.2f} a quarter (quarter to {end}) vs ${old:,.2f} within the past year"))
+    if rep.guidance:
+        out.append((6, f"Guidance withdrawn or lowered ({rep.guidance[0]})"))
+    return out
 
 
 # ------------------------------------------------------------------------------------------
@@ -215,23 +322,71 @@ def _heavy_selling(rep: Report) -> str:
             "Shown for awareness, not scored (insider selling predicts little on its own)")
 
 
-def sector_line(s: StockStats, sector: tuple[str, str, StockStats]) -> str:
+def sector_line(s: StockStats, sector, prefix: str = "") -> str:
     etf, label, e = sector
     parts = [f"{n} {pct(a)} vs {pct(b)}" for n, a, b in (("1m", s.ret_1m, e.ret_1m), ("3m", s.ret_3m, e.ret_3m),
                                                          ("1y", s.ret_1y, e.ret_1y)) if a is not None and b is not None]
     how = compare(s.ret_1m, e.ret_1m)
-    note = {"with": "moving with its sector", "worse": "falling behind its sector (company-specific?)",
-            "better": "beating its sector"}.get(how, "")
-    return f"Sector ({_e(label)}, {etf}): " + ", ".join(parts) + (f": {note}" if note else "")
+    note = {"with": "moving with its group", "worse": "falling behind its group (company-specific?)",
+            "better": "beating its group"}.get(how, "")
+    name = prefix or ("Peers" if etf.startswith("peers") else "Sector")
+    where = f"{_e(label)}, {etf.replace('peers: ', 'avg of ')}"
+    return f"{name} ({where}): " + ", ".join(parts) + (f": {note}" if note else "")
 
 
-def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> str:
+def _buyer_lines(L: list, rep: Report, b, c, w) -> None:
+    """One buyer: window total (and what was new in this alert), price, date, and context."""
+    sig = rep.signal
+    bits = []
+    if c.pct_of_holdings is not None:
+        bits.append(f"adds {c.pct_of_holdings:.0%} to holdings")
+    elif c.new_position:
+        bits.append("new position")
+    bits.append("first buy in 12m" if c.prior_buys == 0 else f"{c.prior_buys} earlier buys")
+    if c.sells_usd > 0:
+        bits.append(f"sold {usd(c.sells_usd)} in 12m")
+    if c.plan_10b5_1:
+        bits.append("pre-set plan")
+    if c.prior_buys >= 3 and c.pct_of_holdings is not None and c.pct_of_holdings < 0.01:
+        bits.append("routine buyer")
+    price = f" @ ${b.price:,.2f}" if b.price else ""
+    info = rep.roles.get(b.name)
+    role = b.role + (f" · {info.chair} per company filings" if info and info.chair and "chair" not in b.role.lower() else "")
+    amount = usd(b.usd)
+    rows = [r for r in (w.rows if w else []) if r.cik in (b.cik, (b.cik or b.name).lower())]
+    if len(rows) > 1:
+        dates = sorted({r.date for r in rows})
+        span = dates[0] if len(dates) == 1 else f"{dates[0]} to {dates[-1]}"
+        new_usd = sum(r.usd for r in rows if r.new)
+        newpart = f"{usd(new_usd)} new in this alert, " if 0 < new_usd < b.usd - 1 else ""
+        amount = f"{newpart}{usd(b.usd)} total in {len(rows)} buys"
+        when = span
+    else:
+        when = b.date
+    L.append(f"• {_e(b.name)} ({_e(role)}): {amount}{price} on {when} — {', '.join(bits)}")
+    if info and info.investor:
+        q = info.investor if len(info.investor) <= 200 else info.investor[:200].rsplit(" ", 1)[0] + "…"
+        L.append(f"   ℹ️ Board seat tied to an investment deal: “{_e(q)}”")
+    if c.granted_shares > 0 and b is sig.buyers[0]:
+        L.append(f"   Received {c.granted_shares:,.0f} sh from the company vs {c.bought_shares:,.0f} bought on the open market (12m)")
+
+
+def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 7600) -> str:
+    """The Telegram notifier splits anything over one message (4096 characters) at line breaks,
+    so a long report arrives as two messages rather than being cut short."""
     sig, f, s, L = rep.signal, rep.fundamentals, rep.stats, []
     L.append(f"\U0001F4CA <b>{_e(label)} · {_e(sig.ticker)}</b> ({_e(rep.name)})")
-    if sig.buyers:
+    w = rep.window
+    trig = w.alert if w else sig
+    if trig.buyers:
+        n = len({b.cik or b.name for b in trig.buyers})
+        L.append(f"Trigger: {n} insider{'s' if n != 1 else ''} bought {usd(trig.total_usd)} "
+                 f"({trig.first_date} to {trig.last_date})")
+    if w and (sig.total_usd > trig.total_usd + 1 or len(sig.buyers) > len(trig.buyers)):
         n = len({b.cik or b.name for b in sig.buyers})
-        L.append(f"Trigger: {n} insider{'s' if n != 1 else ''} bought {usd(sig.total_usd)} "
-                 f"({sig.first_date} to {sig.last_date})")
+        L.append(f"Last {w.days} days, all open-market buys: {n} insider{'s' if n != 1 else ''}, "
+                 f"{len(w.rows)} buys, {usd(sig.total_usd)} ({sig.first_date} to {sig.last_date}). "
+                 "Scored on the whole window")
     L.append("")
     L.extend(format_verdict(decide(rep), _e))
     if rep.issuer_type == "fund_or_trust":
@@ -239,21 +394,30 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
                  "and risk analysis are skipped. Treat the insider signal with caution.")
     # 1 - the buy
     L.append("\n<b>1 · The buy</b>")
-    for b, c in list(zip(sig.buyers, rep.contexts))[:4]:
-        bits = []
-        if c.pct_of_holdings is not None:
-            bits.append(f"adds {c.pct_of_holdings:.0%} to holdings")
-        elif c.new_position:
-            bits.append("new position")
-        bits.append("first buy in 12m" if c.prior_buys == 0 else f"{c.prior_buys} earlier buys")
-        if c.sells_usd > 0:
-            bits.append(f"sold {usd(c.sells_usd)} in 12m")
-        if c.plan_10b5_1:
-            bits.append("pre-set plan")
-        price = f" @ ${b.price:,.2f}" if b.price else ""
-        L.append(f"• {_e(b.name)} ({_e(b.role)}): {usd(b.usd)}{price} on {b.date} — {', '.join(bits)}")
-        if c.granted_shares > 0 and b is sig.buyers[0]:
-            L.append(f"   Received {c.granted_shares:,.0f} sh from the company vs {c.bought_shares:,.0f} bought on the open market (12m)")
+    pairs = list(zip(sig.buyers, rep.contexts))
+    if w:
+        new_keys = {r.cik for r in w.rows if r.new}
+        isnew = lambda b: (b.cik or b.name).lower() in new_keys or b.cik in new_keys
+        groups = [("New in this alert", [x for x in pairs if isnew(x[0])]),
+                  (f"Earlier in the last {w.days} days (already reported or under the alert rules)",
+                   [x for x in pairs if not isnew(x[0])])]
+        if not groups[1][1]:
+            groups = [("", groups[0][1])]
+    else:
+        groups = [("", pairs)]
+    shown = 0
+    for title, group in groups:
+        if not group or shown >= 6:
+            continue
+        if title:
+            L.append(f"<i>{_e(title)}</i>")
+        for b, c in group[:6 - shown]:
+            shown += 1
+            _buyer_lines(L, rep, b, c, w)
+    if w:
+        note = trend_note(w, rep.bars)
+        if note:
+            L.append("Trend: " + _e(note))
     if rep.conviction:
         score, band, why = rep.conviction
         L.append(f"Signal strength: <b>{band}</b> ({score}/100): " + "; ".join(_e(w) for w in why))
@@ -267,7 +431,14 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
         L.append(f"(read {h.filings - h.failed} of {h.filings} Form 4 filings)")
     if h and h.covered_from:
         L.append(f"(Form 4 history read back to {h.covered_from} only: filing limit reached)")
-    priced = [b for b in sig.buyers if b.price]
+    nw = rep.news
+    if nw and (nw.events or nw.prior_ret is not None):
+        what = ", ".join(f"{w} ({d})" for d, w in nw.events[:3]) or "no 8-K news"
+        before = f"; stock {pct(nw.prior_ret)} in the 5 trading days before the first buy" if nw.prior_ret is not None else ""
+        after = f", {pct(nw.since_ret)} since" if nw.since_ret is not None else ""
+        tag = "📰 Bought after news: " if nw.events else "News in the 10 days before the buy: "
+        L.append(tag + _e(what) + before + after)
+    priced = [b for b in trig.buyers if b.price]                   # what the insiders in THIS alert paid
     if s and priced:
         bp = sum(b.usd for b in priced) / max(sum(b.shares for b in priced), 1)
         L.append(f"Price now ${s.price:,.2f} ({s.price / bp - 1:+.1%} vs average insider price ${bp:,.2f})")
@@ -276,7 +447,17 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
                      "possible split or data error. Check before using the levels.")
     if rep.issuer_type != "fund_or_trust":
         # 2 - the company
-        L.append("\n<b>2 · Company</b>" + (f" (FY ending {f.fy_end})" if f and f.fy_end else ""))
+        when = []
+        if f and f.fy_end:
+            when.append(f"FY ending {f.fy_end}")
+        if f and f.bs_date and f.bs_date != f.fy_end:
+            when.append(f"balance sheet {f.bs_date}")
+        if f and f.ttm_end and f.ttm_end != f.fy_end:
+            when.append(f"profit for the 12 months to {f.ttm_end}")
+        L.append("\n<b>2 · Company</b>" + (f" ({'; '.join(when)})" if when else ""))
+        if f and rep.changes:
+            L.append(f"⚠️ <b>STALE</b>: since the {f.bs_date} balance sheet: {_e(describe_changes(rep.changes))}. "
+                     "Debt, equity and P/B below don't include these yet.")
         if f:
             L.append(f"Revenue {usd(f.revenue)} ({pct(f.rev_growth)}), net income {usd(f.net_income)}"
                      + (f" ({pct(f.net_margin, False)} margin)" if f.net_margin is not None else ""))
@@ -294,10 +475,18 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
                 extra.append(f"latest quarter revenue {pct(f.q_rev_yoy)} YoY")
             if f.share_growth is not None:
                 extra.append(f"share count {pct(f.share_growth)} vs a year ago")
+            if f.ni_ttm is not None and f.ttm_end != f.fy_end:
+                extra.append(f"profit last 12 months {usd(f.ni_ttm)}")
             if extra:
-                L.append("; ".join(extra).capitalize())
+                line = "; ".join(extra)
+                L.append(line[:1].upper() + line[1:])
+            if f.dividend_cut:
+                old, new, end = f.dividend_cut
+                L.append(f"⚠️ Dividend cut: ${new:,.2f} a quarter (to {end}) vs ${old:,.2f} within the past year")
         else:
             L.append("No financial statements found on file.")
+        if rep.guidance:
+            L.append(f"⚠️ Guidance withdrawn or lowered ({rep.guidance[0]}): “{_e(rep.guidance[1][:160])}”")
         if rep.going_concern:
             L.append(f"⛔ Going-concern wording: “{_e(rep.going_concern)}”")
         for e in rep.events[:6]:
@@ -321,6 +510,8 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
             L.append("Returns: " + rr)
             if rep.sector:
                 L.append(sector_line(s, rep.sector))
+            if rep.sector_broad:
+                L.append(sector_line(s, rep.sector_broad, prefix="Broad sector"))
             if s.vol_ann is not None:
                 L.append(f"Volatility: <b>{volatility_band(s.vol_ann)}</b> ({s.vol_ann:.0%} a year, "
                          f"about {s.daily_vol:.1%} on a typical day)")
@@ -336,11 +527,18 @@ def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 3900) -> 
                          "bad data or major news")
             if rep.valuation:
                 names = {"P/E": "P/E (last 12m)" if f and f.ni_ttm is not None else "P/E",
-                         "P/E latest qtr x4": "P/E (latest quarter x4)"}
+                         "P/E latest qtr x4": "P/E (latest quarter x4)", "P/FFO": "P/FFO (est., last 12m)",
+                         "P/B": "P/B (STALE)" if rep.changes else "P/B"}
                 L.append("Valuation: " + ", ".join(f"{names.get(k, k)} {v:.1f}" for k, v in rep.valuation.items()))
                 if "P/E latest qtr x4" in rep.valuation:
-                    L.append("Share count changed a lot this year (merger or offering?), so the 12-month P/E mixes "
-                             "old and new share counts; the latest-quarter figure may be closer")
+                    L.append("Share count changed a lot this year (merger or offering?), so the latest-quarter run rate "
+                             "is shown first; the 12-month P/E mixes old and new share counts")
+                if "P/FFO" in rep.valuation:
+                    L.append("REIT: valued on funds from operations (profit + property depreciation - property-sale "
+                             "gains), estimated from SEC data")
+            if f and f.gains_ttm and f.ni_ttm and f.ni_ttm > 0 and f.gains_ttm > 0.25 * f.ni_ttm:
+                L.append(f"⚠️ 12-month profit includes {usd(f.gains_ttm)} of property-sale gains "
+                         f"({f.gains_ttm / f.ni_ttm:.0%} of it): a P/E would flatter the company")
         else:
             L.append("Price data unavailable this time.")
         # 4 - risk

@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
-from .clusters import find_clusters, find_large_buys
+from .clusters import cluster_insiders, find_clusters, find_large_groups
 from .config import Config
 from .form4 import parse_form4
-from .issuers import check_issuer, timing_line
-from .notify import format_cluster, format_large
+from .issuers import check_issuer, filed_times, timing_line
+from .notify import format_cluster, format_large_group
 from .state import State
 from . import analysis_hook
 
@@ -82,30 +82,61 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
     # 3. alerts
     purchases = state.all_purchases()
     today = now.date()
-    pending = [(f"cluster:{c.key}", format_cluster(c), "cluster_alerts", "cluster", c)
-               for c in find_clusters(purchases, cfg, today)]
-    pending += [(f"single:{p.uid}", format_large(p), "large_alerts", "large", p)
-                for p in find_large_buys(purchases, cfg, today)]
-
-    delivered = []                               # alerts actually sent this run
-    for key, text, counter, kind, obj in pending:
+    pending = []                                 # (keys to mark, text, counter, kind, object)
+    # The first run on the v2 rules (added-up large buys, price floor judged per company) must not
+    # alert on older rows those rules newly count: remember them quietly, once.
+    upgrading = "v2_alerting" not in state.upgrades
+    state.upgrades.setdefault("v2_alerting", now.isoformat())
+    for c in find_clusters(purchases, cfg, today):
+        key = f"cluster:{c.key}"
         if key in state.alerted:
             continue
+        # The key changes whenever the set of insiders changes, including when an old buy ages out of
+        # the window. Only a NEW insider joining is news: a smaller re-run of an alerted cluster is not.
+        before = set().union(*(s for s in (cluster_insiders(k, c.issuer_cik) for k in state.alerted) if s))
+        just_filed = any(now - ft <= timedelta(minutes=30) for ft in filed_times(c.purchases))
+        if (upgrading and not first_run and not just_filed) or (before and not ({p.insider_key for p in c.purchases} - before)):
+            state.mark_alerted(key, now)
+            continue
+        pending.append(([key], format_cluster(c), "cluster_alerts", "cluster", c))
+    for g in find_large_groups(purchases, cfg, today):
+        # each purchase row is remembered as single:<uid>; alert when the rows not alerted before
+        # add up to a large buy on their own (or nothing was alerted yet and the total is large)
+        fresh = [p for p in g.purchases if f"single:{p.uid}" not in state.alerted]
+        if not fresh:
+            continue
+        # a stale filing (older than 2 days, e.g. history loaded before the upgrade) never triggers it
+        times = filed_times(fresh)
+        if (upgrading and not any(now - ft <= timedelta(minutes=30) for ft in times)) \
+                or not any(now - ft <= timedelta(days=2) for ft in times):
+            for p in fresh:
+                state.mark_alerted(f"single:{p.uid}", now)
+            continue
+        if len(fresh) < len(g.purchases) and sum(p.value for p in fresh) < cfg.large_buy_usd:
+            continue
+        pending.append(([f"single:{p.uid}" for p in g.purchases], format_large_group(g),
+                        "large_alerts", "large", g))
+
+    delivered = []                               # alerts actually sent this run
+    for keys, text, counter, kind, obj in pending:
         if first_run:
-            state.mark_alerted(key, now)       # baseline: don't blast old history
+            for key in keys:
+                state.mark_alerted(key, now)   # baseline: don't blast old history
             continue
         fund, why = check_issuer(state, client, obj.issuer_cik, now)
         if fund:                               # ETF / fund / commodity trust: not an operating-company signal
             print(f"skipped fund alert {obj.ticker} ({obj.issuer_name}): {why}")
-            state.mark_alerted(key, now)
+            for key in keys:
+                state.mark_alerted(key, now)
             summary["fund_skipped"] += 1
             continue
-        line, secs = timing_line(obj.purchases if kind == "cluster" else [obj], clock())
+        line, secs = timing_line(obj.purchases, clock())
         if line:
             text = text + "\n" + line
             print(f"latency {kind} {obj.ticker}: {secs:.0f}s from SEC acceptance to send")
         if notifier.send(text):
-            state.mark_alerted(key, now)       # only after a successful send
+            for key in keys:
+                state.mark_alerted(key, now)   # only after a successful send
             summary[counter] += 1
             delivered.append((kind, obj))
 

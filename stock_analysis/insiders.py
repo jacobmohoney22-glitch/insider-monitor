@@ -205,7 +205,30 @@ def is_top_role(role: str) -> bool:
     return bool(TOP_ROLE.search(role or ""))
 
 
-def score_signal(signal: Signal, ctxs: list[BuyerContext], hist: HistoryStats | None, events=()):
+_CHAIR = re.compile(r"(?<!vice )(?<!vice-)\bchair", re.I)
+ROLE_POINTS = (   # (pattern, points, wording); the first match wins
+    (re.compile(r"\b(ceo|chief executive)", re.I), 20, "the CEO"),
+    (re.compile(r"\b(cfo|chief financial)", re.I), 20, "the CFO"),
+    (re.compile(r"\b(coo|chief operating|cio|chief investment)\b|(?<!vice )(?<!vice-)\bpresident\b", re.I), 15,
+     "a senior executive (COO, CIO or president)"),
+)
+
+
+def role_points(role: str, chair: str = "") -> tuple[int, str]:
+    """Points for the most senior buyer. Chairman comes from the Form 4 title or from company filings
+    (Form 4s often just say "Director")."""
+    for rx, pts, words in ROLE_POINTS:
+        if rx.search(role or ""):
+            return pts, words
+    if chair or _CHAIR.search(role or ""):
+        return 20, "the " + ((chair or "chairman").lower())
+    if OTHER_ROLE.search(role or ""):
+        return 10, "an officer or director"
+    return (4, "an outside holder (e.g. 10% owner)") if role else (0, "")
+
+
+def score_signal(signal: Signal, ctxs: list[BuyerContext], hist: HistoryStats | None, events=(),
+                 roles: dict | None = None):
     """How strong is the insider signal? Transparent additive score, 0-100.
     Missing data never adds points: checks that need the Form 4 history are skipped when it is incomplete."""
     pts, why = 0, []
@@ -225,12 +248,22 @@ def score_signal(signal: Signal, ctxs: list[BuyerContext], hist: HistoryStats | 
         if usd >= floor:
             add(p, f"${usd:,.0f} total (over ${floor:,})")
             break
-    if any(is_top_role(b.role) for b in signal.buyers):
-        add(20, "a top executive is buying")
-    elif any(OTHER_ROLE.search(b.role or "") for b in signal.buyers):
-        add(10, "an officer or director is buying")
-    elif signal.buyers:
-        add(4, "buyer is an outside holder (e.g. 10% owner)")
+    roles = roles or {}
+    ranked = [role_points(b.role, getattr(roles.get(b.name), "chair", "")) for b in signal.buyers]
+    if ranked:
+        prio = lambda x: (x[0], "CEO" in x[1], "chair" in x[1])     # ties: CEO, then chairman, then CFO
+        pts_role, words = max(ranked, key=prio)
+        if pts_role >= 20 and "chair" in words and not any(_CHAIR.search(b.role or "") for b in signal.buyers):
+            words += " (per company filings; the Form 4 just says Director)"
+        if pts_role == 4:
+            add(4, "buyer is an outside holder (e.g. 10% owner)")
+        elif pts_role:
+            add(pts_role, f"{words} is buying")
+    for b in signal.buyers:
+        info = roles.get(b.name)
+        if info is not None and getattr(info, "investor", ""):
+            why.append(f"note: {b.name} joined the board through an investment deal (likely represents a "
+                       f"major investor, so the buy may support that investment)")
     best = max((c.pct_of_holdings for c in ctxs if c.pct_of_holdings is not None), default=None)
     if best is not None and best >= 0.25:
         add(15, f"one buyer added {best:.0%} to their holdings")
@@ -241,6 +274,15 @@ def score_signal(signal: Signal, ctxs: list[BuyerContext], hist: HistoryStats | 
         add(10, "first open-market buy in the look-back period for at least one buyer")
     elif not complete:
         why.append("note: Form 4 history incomplete, so the first-buy and selling checks were skipped")
+    if complete and ctxs:
+        routine = [c for c in ctxs if c.prior_buys >= 3 and c.pct_of_holdings is not None and c.pct_of_holdings < 0.01]
+        if routine:
+            r = max(routine, key=lambda c: c.prior_buys)
+            text = (f"routine buying: {r.name}'s buy #{r.prior_buys + 1} in 12 months, adding under 1% to holdings")
+            if len(routine) == len(ctxs):
+                add(-10, text)
+            else:
+                add(-5, text + " (other buyers are not routine)")
     if complete and hist.officer_sell_usd_90d > 2 * max(hist.buy_usd_90d, 1.0) and hist.officer_sell_usd_90d > 250_000:
         add(-5, "officers sold far more than insiders bought in the last 90 days (outside pre-set plans)")
     if any(c.plan_10b5_1 for c in ctxs):

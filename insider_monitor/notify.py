@@ -4,7 +4,7 @@ import html
 
 import requests
 
-from .clusters import Cluster
+from .clusters import Cluster, LargeBuy
 from .form4 import Purchase
 
 TELEGRAM_LIMIT = 4096
@@ -25,11 +25,33 @@ def _line(p: Purchase) -> str:
             f"= {_money(p.value)} on {p.tx_date}{link}")
 
 
+def _per_insider(purchases) -> list[str]:
+    """Each insider's rows, with a combined line when they bought more than once."""
+    by: dict[str, list[Purchase]] = {}
+    for p in purchases:
+        by.setdefault(p.insider_key, []).append(p)
+    lines = []
+    for ps in sorted(by.values(), key=lambda ps: -sum(p.value for p in ps)):
+        lines += [_line(p) for p in ps]
+        if len(ps) > 1:
+            dates = sorted({p.tx_date for p in ps})
+            span = dates[0] if len(dates) == 1 else f"{dates[0]} to {dates[-1]}"
+            lines.append(f"   = <b>{_esc(ps[0].insider)}: {_money(sum(p.value for p in ps))} in {len(ps)} buys</b> ({span})")
+    return lines
+
+
 def format_cluster(c: Cluster) -> str:
     head = f"🚨 <b>INSIDER CLUSTER BUY: {_esc(c.ticker)}</b> ({_esc(c.issuer_name)})"
     sub = (f"{c.insider_count} insiders bought {_money(c.total_value)} "
            f"between {c.first_date} and {c.last_date}")
-    return "\n".join([head, sub, ""] + [_line(p) for p in c.purchases])
+    return "\n".join([head, sub, ""] + _per_insider(c.purchases))
+
+
+def format_large_group(g: LargeBuy) -> str:
+    head = f"🚨 <b>INSIDER LARGE BUY: {_esc(g.ticker)}</b> ({_esc(g.issuer_name)})"
+    if len(g.purchases) == 1:
+        return head + "\n" + _line(g.purchases[0])
+    return "\n".join([head] + _per_insider(g.purchases))
 
 
 def format_large(p: Purchase) -> str:

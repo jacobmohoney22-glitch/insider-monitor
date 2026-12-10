@@ -1,6 +1,6 @@
 from stock_analysis.fundamentals import extract_fundamentals, shares_year_ago, ttm
 from stock_analysis.report import sector_line
-from stock_analysis.sector import compare, sector_for
+from stock_analysis.sector import compare, sector_for, sub_industry
 from types import SimpleNamespace as NS
 
 
@@ -37,9 +37,11 @@ def test_share_count_change_catches_a_merger_this_year():
 
 
 def test_sector_mapping():
-    assert sector_for("6022") == ("KRE", "regional banks")
-    assert sector_for("2836") == ("XBI", "biotech")
-    assert sector_for("3674") == ("SMH", "semiconductors")
+    assert sector_for("6022") == ("XLF", "financials") and sub_industry("6022")[:2] == ("KRE", "regional banks")
+    assert sector_for("2836") == ("XLV", "health care") and sub_industry("2836")[:2] == ("XBI", "biotech")
+    assert sector_for("3674") == ("XLK", "technology") and sub_industry("3674")[:2] == ("SMH", "semiconductors")
+    assert sub_industry("6798", "healthcare", "WELL")[2] == ["VTR", "OHI", "DOC", "SBRA", "CTRE", "NHI"]
+    assert sub_industry("6798", "mortgage")[0] == "REM" and sub_industry("6798") is None
     assert sector_for("6770") is None and sector_for("") is None and sector_for("0100") is None
 
 
@@ -49,4 +51,7 @@ def test_sector_compare_and_line():
     s = NS(ret_1m=-0.11, ret_3m=-0.08, ret_1y=0.04)
     e = NS(ret_1m=-0.10, ret_3m=-0.11, ret_1y=0.05)
     line = sector_line(s, ("KRE", "regional banks", e))
-    assert line.startswith("Sector (regional banks, KRE): 1m -11% vs -10%") and "moving with its sector" in line
+    assert line.startswith("Sector (regional banks, KRE): 1m -11% vs -10%") and "moving with its group" in line
+    peers = sector_line(s, ("peers: WELL, VTR", "healthcare REITs", e))
+    assert peers.startswith("Peers (healthcare REITs, avg of WELL, VTR): 1m -11%")
+    assert sector_line(s, ("XLRE", "real estate", e), prefix="Broad sector").startswith("Broad sector (real estate, XLRE)")

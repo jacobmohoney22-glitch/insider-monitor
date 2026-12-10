@@ -23,6 +23,7 @@ class Buyer:
     price: float | None
     usd: float
     date: str
+    rows: tuple = ()                # (date, shares, price) of each purchase row, when known
 
 
 @dataclass

@@ -26,6 +26,7 @@ class AnalysisConfig:
     # data limits
     history_months: int = 12
     history_cap: int = 120           # max Form 4 filings read per company
+    window_days: int = 30            # every open-market buy at the company in this many days is analysed
     deadline_s: float = 240.0        # total time budget for all analyses in one run
 
     @classmethod
@@ -39,6 +40,7 @@ class AnalysisConfig:
             account_size=_num(env, "ACCOUNT_SIZE", 0.0),
             risk_per_trade_pct=_num(env, "RISK_PER_TRADE_PCT", 1.0),
             deadline_s=_num(env, "ANALYSIS_DEADLINE_S", 240.0),
+            window_days=_num(env, "ANALYSIS_WINDOW_DAYS", 30, int),
         )
 
     @property

@@ -9,6 +9,7 @@ class Sources:
     def __init__(self, http):
         self.http = http
         self._tickers: dict[str, str] | None = None
+        self._blocked: set[str] = set()          # price providers that refused us this run
 
     def cik_for_ticker(self, ticker: str) -> str | None:
         if self._tickers is None:
@@ -45,5 +46,12 @@ class Sources:
         r.raise_for_status()
         return r.content[:max_bytes].decode("utf-8", errors="replace")
 
+    def filing_index(self, cik: str, accession: str) -> list[str]:
+        """File names inside one filing (to find press-release exhibits)."""
+        url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}/index.json"
+        r = self.http.get(url)
+        r.raise_for_status()
+        return [i.get("name", "") for i in (r.json().get("directory") or {}).get("item", [])]
+
     def prices(self, symbol: str):
-        return fetch_prices(self.http, symbol)
+        return fetch_prices(self.http, symbol, skip=self._blocked)
