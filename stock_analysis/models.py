@@ -65,6 +65,8 @@ class InsiderTrade:
     accession: str
     holdings_after: float | None = None   # all ownership lines (direct + trusts/LLCs) of this security, after the filing
     filing_date: str = ""
+    line: str = ""                  # ownership line: "D" or "I: <nature>" (holdings are tracked per line)
+    security: str = ""              # security title, lower case
 
     @property
     def usd(self) -> float:

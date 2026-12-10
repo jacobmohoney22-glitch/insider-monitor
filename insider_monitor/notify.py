@@ -8,6 +8,20 @@ from .clusters import Cluster, LargeBuy
 from .form4 import Purchase
 
 TELEGRAM_LIMIT = 4096
+SEPARATOR = "\n\n"
+
+
+def filing_links(purchases, limit: int = 3) -> str:
+    """' · Form 4: 1 2' with links to the newest filings behind an alert."""
+    seen, out = set(), []
+    for p in sorted(purchases, key=lambda p: p.filed_at or "", reverse=True):
+        if p.index_url and p.index_url not in seen:
+            seen.add(p.index_url)
+            out.append(p.index_url)
+    if not out:
+        return ""
+    links = " ".join(f'<a href="{html.escape(u, quote=True)}">{i + 1}</a>' for i, u in enumerate(out[:limit]))
+    return f" · Form 4: {links}"
 
 
 def _esc(s: str) -> str:

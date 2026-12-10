@@ -51,7 +51,8 @@ def test_run_analysis_caps_and_isolates_failures():
             raise RuntimeError("boom")                                        # the biggest one blows up
         return f"REPORT {sig.ticker}"
     sent = analysis_hook.run_analysis(Config(analysis_max_per_run=3), n, alerts, NOW, analyzer)
-    assert seen == ["T4", "T3", "T2"] and sent == 2 and n.sent == ["REPORT T3", "REPORT T2"]
+    pre = "📊 <b>Analysis</b> (alert sent earlier)\n"
+    assert seen == ["T4", "T3", "T2"] and sent == 2 and n.sent == [pre + "REPORT T3", pre + "REPORT T2"]
     assert analysis_hook.run_analysis(Config(), n, [], NOW, analyzer) == 0
 
 
@@ -74,18 +75,24 @@ def baseline(tmp_path, **kw):
     return c, n
 
 
-def test_analysis_follows_the_alert_after_state_is_saved(tmp_path):
+def test_alert_and_analysis_arrive_as_one_message(tmp_path):
     c, n = baseline(tmp_path, analysis_enabled=True)
     calls = []
 
     def analyzer(sig, today):
-        # by the time analysis runs, the alert must already be recorded as sent
-        calls.append((sig.ticker, len(State.load(c.state_path).alerted)))
+        calls.append(sig.ticker)
         return f"REPORT {sig.ticker} ({len(sig.buyers)} buyers, ${sig.total_usd:,.0f})"
     s = run_once(c, make_world(CLUSTER), n, now=NOW, analyzer=analyzer)
-    assert s["cluster_alerts"] == 1 and s["analyses_sent"] == 1
-    assert "insider" in n.sent[1].lower() and n.sent[2] == "REPORT ACME (2 buyers, $160,000)"   # alert first, analysis second
-    assert calls == [("ACME", 1)]
+    assert s["cluster_alerts"] == 1 and s["analyses_sent"] == 1 and calls == ["ACME"]
+    assert len(n.sent) == 2 and n.sent[1].startswith("REPORT ACME (2 buyers, $160,000)")    # baseline + ONE message
+    assert "Form 4:" in n.sent[1] and "CLUSTER" not in n.sent[1]                             # no separate plain alert
+    assert len(State.load(c.state_path).alerted) == 1
+
+
+def test_more_companies_than_the_cap_get_plain_alerts_then_follow_ups(tmp_path):
+    c, n = baseline(tmp_path, analysis_enabled=True, analysis_max_per_run=0)
+    s = run_once(c, make_world(CLUSTER), n, now=NOW, analyzer=lambda sig, today: f"REPORT {sig.ticker}")
+    assert s["cluster_alerts"] == 1 and "CLUSTER" in n.sent[1]                 # plain alert goes out at once
 
 
 def test_a_crashing_analysis_never_affects_alerts(tmp_path):
@@ -115,12 +122,13 @@ def test_analysis_is_skipped_when_disabled_or_on_baseline(tmp_path):
     assert called == []                                                          # first run = silent baseline
 
 
-def test_failed_alert_send_means_no_analysis(tmp_path):
+def test_failed_send_is_not_marked_and_retried(tmp_path):
     c, _ = baseline(tmp_path, analysis_enabled=True)
-    called = []
     bad = FakeNotifier(ok=False)
-    run_once(c, make_world(CLUSTER), bad, now=NOW, analyzer=lambda s, t: called.append(1) or "x")
-    assert called == []                                                          # nothing delivered, nothing to analyse
+    run_once(c, make_world(CLUSTER), bad, now=NOW, analyzer=lambda s, t: "x")
+    assert len(State.load(c.state_path).alerted) == 0                            # not sent, so not remembered
+    good = FakeNotifier()
+    assert run_once(c, make_world(CLUSTER), good, now=NOW, analyzer=lambda s, t: "x")["cluster_alerts"] == 1
 
 
 # ---------- analysis log and carry-over queue (live runs only) ----------

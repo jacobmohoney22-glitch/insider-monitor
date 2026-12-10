@@ -8,7 +8,7 @@ from .clusters import cluster_insiders, find_clusters, find_large_groups
 from .config import Config
 from .form4 import parse_form4
 from .issuers import check_issuer, filed_times, timing_line
-from .notify import format_cluster, format_large_group
+from .notify import SEPARATOR, filing_links, format_cluster, format_large_group
 from .state import State
 from . import analysis_hook
 
@@ -117,7 +117,7 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
         pending.append(([f"single:{p.uid}" for p in g.purchases], format_large_group(g),
                         "large_alerts", "large", g))
 
-    delivered = []                               # alerts actually sent this run
+    ready = []                                   # alerts that will be sent this run
     for keys, text, counter, kind, obj in pending:
         if first_run:
             for key in keys:
@@ -130,15 +130,47 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
                 state.mark_alerted(key, now)
             summary["fund_skipped"] += 1
             continue
-        line, secs = timing_line(obj.purchases, clock())
+        ready.append((keys, text, counter, kind, obj))
+
+    # With the analysis on, each company gets ONE message: the analysis (which lists the buys) replaces
+    # the plain alert. A company that can't be analysed in time still gets its plain alert right away
+    # (and a follow-up analysis later), so an alert is never held back by the analysis.
+    analysed: dict = {}                          # ticker -> (signal, text, record)
+    if cfg.analysis_enabled and not first_run and analyzer is None:
+        try:
+            analyzer = analysis_hook.make_analyzer()     # one time budget shared by both analysis steps
+        except Exception as e:
+            print(f"analysis unavailable: {type(e).__name__}: {e}")
+    if ready and cfg.analysis_enabled and analyzer is not None:
+        try:
+            analysed = analysis_hook.analyse_now(cfg, [(kind, obj) for _, _, _, kind, obj in ready], now, analyzer)
+        except Exception as e:
+            print(f"combined analysis failed, sending plain alerts: {type(e).__name__}: {e}")
+            analysed = {}
+    delivered, combined_log = [], []             # alerts actually sent; analyses sent inside them
+    groups: dict[str, list] = {}
+    for item in ready:
+        groups.setdefault(item[4].ticker.upper(), []).append(item)
+    for ticker, items in groups.items():
+        purchases = [p for _, _, _, _, obj in items for p in obj.purchases]
+        got = analysed.get(ticker)
+        line, secs = timing_line(purchases, clock(), short=bool(got))
         if line:
-            text = text + "\n" + line
-            print(f"latency {kind} {obj.ticker}: {secs:.0f}s from SEC acceptance to send")
-        if notifier.send(text):
-            for key in keys:
-                state.mark_alerted(key, now)   # only after a successful send
-            summary[counter] += 1
-            delivered.append((kind, obj))
+            print(f"latency {ticker}: {secs:.0f}s from SEC acceptance to send")
+        if got:
+            text = got[1] + ("\n" + line if line else "") + filing_links(purchases)
+        else:
+            text = SEPARATOR.join(t for _, t, _, _, _ in items) + ("\n" + line if line else "")
+        ok = notifier.send(text)
+        if got:
+            combined_log.append((got[0], got[2], ok))
+        if ok:
+            for keys, _, counter, kind, obj in items:
+                for key in keys:
+                    state.mark_alerted(key, now)   # only after a successful send
+                summary[counter] += 1
+                if not got:
+                    delivered.append((kind, obj))   # still needs its analysis (sent as a follow-up)
 
     if first_run:
         state.started = now.isoformat()
@@ -155,8 +187,8 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
     # alerts left waiting by earlier runs, so it runs even when nothing new was delivered.
     if cfg.analysis_enabled and not first_run:
         try:
-            summary["analyses_sent"] = analysis_hook.run_analysis(cfg, notifier, delivered, now, analyzer,
-                                                                  persist=persist)
+            summary["analyses_sent"] = len(combined_log) + analysis_hook.run_analysis(
+                cfg, notifier, delivered, now, analyzer, persist=persist, done_now=combined_log)
         except Exception as e:
             print(f"analysis step failed: {type(e).__name__}: {e}")
     return summary

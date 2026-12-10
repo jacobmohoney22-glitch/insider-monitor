@@ -80,7 +80,7 @@ def filed_times(purchases) -> list[datetime]:
     return [t if t.tzinfo else t.replace(tzinfo=timezone.utc) for t in out]
 
 
-def timing_line(purchases, sent: datetime) -> tuple[str, float | None]:
+def timing_line(purchases, sent: datetime, short: bool = False) -> tuple[str, float | None]:
     """'⏱ SEC accepted the filing 4:32 PM ET · alert sent 4:35 PM ET (3 min later)'.
     For a cluster, the newest filing (the one that completed it) is used."""
     times = filed_times(purchases)
@@ -91,4 +91,6 @@ def timing_line(purchases, sent: datetime) -> tuple[str, float | None]:
     f_txt, s_txt = (ft, st) if fd == sd else (f"{fd}, {ft}", f"{sd}, {st}")
     secs = (sent - filed).total_seconds()
     which = "newest filing" if len(times) > 1 else "filing"
+    if short:
+        return f"⏱ SEC {f_txt} → sent {s_txt} ({_duration(secs)})", secs
     return f"⏱ SEC accepted the {which} {f_txt} · alert sent {s_txt} ({_duration(secs)} later)", secs

@@ -312,7 +312,7 @@ def test_classify_auditor_change(doc, expect):
 @pytest.mark.parametrize("doc, expect", [
     ("<p>On November 30, 2026, Jane Doe notified the Board of her resignation as Chief Financial Officer of the "
      "Company, effective immediately.</p><p>Ms. Doe's resignation was not the result of any disagreement with the Company.</p>",
-     ("CFO resigned or was removed (effective immediately)", "red")),
+     ("CFO resigned, no reason given (effective immediately)", "red")),
     ("<p>John Roe, the Company's Chief Executive Officer, informed the Board of his intention to retire effective "
      "March 31, 2027.</p><p>The Board appointed Mary Major as Chief Executive Officer effective upon Mr. Roe's retirement.</p>",
      ("CEO retiring", "watch")),
@@ -320,7 +320,7 @@ def test_classify_auditor_change(doc, expect):
      "terminates Mr. Lee's employment as Chief Financial Officer without cause, he will receive twelve months of salary.</p>",
      ("New CFO appointed", "watch")),
     ("<p>Kim Park resigned as Chief Operating Officer to pursue other opportunities.</p>",
-     ("COO resigned or was removed", "watch")),
+     ("COO left for another role", "watch")),
     ("<p>Tom Brown, Vice President of Sales, resigned from the Company.</p>", None),                 # not a top officer
     ("<p>The Board elected Pat Smith as a director of the Company.</p>", ("New director joined the board", "watch")),
     # contract definitions and "reports to the CEO" are not the CEO leaving (XRN, July/Aug 2026)
@@ -365,9 +365,9 @@ def test_officer_8k_text_changes_label_and_risk():
     w = text_world([("2026-11-01", "5.02")], {"0001-26-900000": CFO_GONE})
     rep = analyze(w, buyer_signal(), acfg(), TODAY)
     e = [e for e in rep.events if e.form == "8-K 5.02"][0]
-    assert e.label == "CFO resigned or was removed (effective immediately)" and e.severity == "red"
+    assert e.label == "CFO resigned, no reason given (effective immediately)" and e.severity == "red"
     assert any("Red-flag filings: CFO resigned" in t for _, t in rep.risk.flags)
-    assert "⚠️ 2026-11-01 8-K 5.02: CFO resigned or was removed" in format_report(rep)
+    assert "⚠️ 2026-11-01 8-K 5.02: CFO resigned, no reason given" in format_report(rep)
 
 
 def test_8k_reads_are_capped_and_shared_per_filing():

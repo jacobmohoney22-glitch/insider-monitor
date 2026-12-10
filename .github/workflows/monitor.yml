@@ -43,6 +43,7 @@ jobs:
       ANALYSIS_ENABLED: ${{ vars.ANALYSIS_ENABLED }}
       ANALYSIS_MAX_PER_RUN: ${{ vars.ANALYSIS_MAX_PER_RUN }}
       ANALYSIS_WINDOW_DAYS: ${{ vars.ANALYSIS_WINDOW_DAYS }}
+      DETAIL: ${{ vars.DETAIL }}
       ACCOUNT_SIZE: ${{ vars.ACCOUNT_SIZE }}
       RISK_PER_TRADE_PCT: ${{ vars.RISK_PER_TRADE_PCT }}
       MAX_LOSS_PCT: ${{ vars.MAX_LOSS_PCT }}

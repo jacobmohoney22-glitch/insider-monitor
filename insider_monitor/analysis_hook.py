@@ -9,6 +9,15 @@ QUEUE_MAX_AGE = timedelta(days=2)     # alerts not analysed within 2 days are lo
 LOG_TEXT_MAX = 160                    # keep each logged reason / flag short
 
 
+def market_date(now: datetime):
+    """Today's date in New York (an 8 PM ET run is still 'today' for prices, though UTC says tomorrow)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return now.astimezone(ZoneInfo("America/New_York")).date()
+    except Exception:
+        return now.date()
+
+
 def signals_from_alerts(delivered):
     """Turn delivered alerts into one analysis Signal per company (cluster beats a lone large buy)."""
     from stock_analysis.models import Buyer, Signal
@@ -30,7 +39,8 @@ def signals_from_alerts(delivered):
             buyers.append(Buyer(name=ps[0].insider, cik=key, role=ps[0].role, shares=shares,
                                 price=(usd / shares if shares and usd else None), usd=usd,
                                 date=max(x.tx_date for x in ps),
-                                rows=tuple((x.tx_date, x.shares, x.price) for x in ps)))
+                                rows=tuple((x.tx_date, x.shares, x.price, getattr(x, "post_shares", None),
+                                            getattr(x, "own_line", "")) for x in ps)))
         sig = Signal(ticker=p0.ticker.upper(), issuer_name=p0.issuer_name, cik=p0.issuer_cik,
                      kind=kind, buyers=buyers)
         cur = best.get(sig.ticker)
@@ -56,7 +66,7 @@ def report_record(rep) -> dict:
         "risk_flags": _short([f[1] for f in risk.flags] if risk else []),
         "risk_overrides": _short(risk.overrides if risk else []),
         "price": st.price if st else None, "price_date": getattr(st, "price_date", None) if st else None,
-        "price_provider": rep.price_provider,
+        "price_provider": rep.price_provider, "price_notes": _short(rep.price_notes, 3),
         "stop": lv.stop if lv else None, "stop_pct": lv.stop_pct if lv else None,
         "targets": [list(t) for t in lv.targets] if lv else [],
         "size_mult": lv.size_mult if lv else None, "too_volatile": lv.too_volatile if lv else None,
@@ -89,7 +99,7 @@ def make_analyzer():
     Returns (telegram text, record to log); `analyzer.out_of_time()` says when the run's budget is spent."""
     from stock_analysis.config import AnalysisConfig
     from stock_analysis.http import Deadline, Http
-    from stock_analysis.report import analyze, format_report
+    from stock_analysis.report import analyze, render
     from stock_analysis.sources import Sources
     acfg = AnalysisConfig.from_env()
     deadline = Deadline(acfg.deadline_s)
@@ -97,7 +107,7 @@ def make_analyzer():
 
     def analyzer(signal, today):
         rep = analyze(src, signal, acfg, today)
-        return format_report(rep, label="INSIDER ANALYSIS"), report_record(rep)
+        return render(rep, acfg.detail), report_record(rep)
     analyzer.out_of_time = deadline.expired
     return analyzer
 
@@ -138,7 +148,29 @@ def _log_entry(sig, alert_at: str, now: datetime, status: str, sent: bool = Fals
             **({"analysis": record} if record else {}), **({"error": error[:300]} if error else {})}
 
 
-def run_analysis(cfg, notifier, delivered, now: datetime, analyzer=None, persist: bool = False) -> int:
+def analyse_now(cfg, items, now: datetime, analyzer=None) -> dict:
+    """Analyse this run's alerts before they are sent, so each company gets one combined message.
+    Returns {ticker: (signal, text, record)} for the companies done (biggest first, at most
+    analysis_max_per_run, within the time budget). Failures are simply left out: they get a plain alert."""
+    analyzer = analyzer or make_analyzer()
+    out_of_time = getattr(analyzer, "out_of_time", lambda: False)
+    out = {}
+    for sig in signals_from_alerts(items)[:cfg.analysis_max_per_run]:
+        if out_of_time():
+            break
+        try:
+            res = analyzer(sig, market_date(now))
+        except Exception as ex:
+            print(f"analysis failed for {sig.ticker}: {type(ex).__name__}: {ex}")
+            continue
+        text, record = res if isinstance(res, tuple) else (res, None)
+        if text:
+            out[sig.ticker] = (sig, text, record)
+    return out
+
+
+def run_analysis(cfg, notifier, delivered, now: datetime, analyzer=None, persist: bool = False,
+                 done_now=()) -> int:
     """Analyse this run's alerts (at most `analysis_max_per_run`, biggest first).
 
     With persist=True (live runs), alerts beyond the cap or the time budget wait in a queue and are
@@ -148,10 +180,12 @@ def run_analysis(cfg, notifier, delivered, now: datetime, analyzer=None, persist
     stamp = now.astimezone(timezone.utc).isoformat(timespec="seconds")
     qpath, lpath = _paths(cfg)
     queue = _load_queue(qpath) if persist else []
-    log: list[dict] = []
+    # analyses already sent inside this run's alerts (one combined message per company)
+    log: list[dict] = [_log_entry(sig, stamp, now, "analysed", sent=ok, record=record) for sig, record, ok in done_now]
+    done_tickers = {sig.ticker for sig, _, _ in done_now}
     # oldest waiting alerts first, then this run's (biggest first); one entry per ticker
     fresh = [{"alert_at": stamp, "signal": _signal_to_dict(s)} for s in signals_from_alerts(delivered)]
-    tickers_now = {e["signal"]["ticker"] for e in fresh}
+    tickers_now = {e["signal"]["ticker"] for e in fresh} | done_tickers
     waiting = []
     for e in queue:
         if e["signal"]["ticker"] in tickers_now:
@@ -172,20 +206,23 @@ def run_analysis(cfg, notifier, delivered, now: datetime, analyzer=None, persist
     analyzer = analyzer or make_analyzer()
     out_of_time = getattr(analyzer, "out_of_time", lambda: False)
     sent, done = 0, 0
+    budget = max(0, cfg.analysis_max_per_run - len(done_now))
     for e in todo:
-        if done >= cfg.analysis_max_per_run or out_of_time():
+        if done >= budget or out_of_time():
             break
         done += 1
         sig = _signal_from_dict(e["signal"]) if persist else None
         if sig is None:                                 # direct calls keep the original Signal objects
             sig = next(s for s in signals_from_alerts(delivered) if s.ticker == e["signal"]["ticker"])
         try:
-            res = analyzer(sig, now.date())
+            res = analyzer(sig, market_date(now))
         except Exception as ex:                         # one bad company must not block the others
             print(f"analysis failed for {sig.ticker}: {type(ex).__name__}: {ex}")
             log.append(_log_entry(sig, e["alert_at"], now, "failed", error=f"{type(ex).__name__}: {ex}"))
             continue
         text, record = res if isinstance(res, tuple) else (res, None)
+        if text:                                        # its plain alert already went out
+            text = "📊 <b>Analysis</b> (alert sent earlier)\n" + text
         ok = bool(text) and notifier.send(text)
         sent += ok
         log.append(_log_entry(sig, e["alert_at"], now, "analysed", sent=ok, record=record))

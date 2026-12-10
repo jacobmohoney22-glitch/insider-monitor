@@ -11,6 +11,9 @@ from __future__ import annotations
 # (low SIC, high SIC, ETF, plain-English label)
 RANGES: list[tuple[int, int, str, str]] = [
     (6770, 6770, "", ""),                                   # blank-check SPACs: nothing to compare
+    (3826, 3826, "XLV", "health care"),                     # lab / life-science instruments are health care
+    (2835, 2835, "XLV", "health care"),
+    (8071, 8071, "XLV", "health care"),
     (6798, 6798, "XLRE", "real estate"),
     (6500, 6553, "XLRE", "real estate"),
     (6000, 6799, "XLF", "financials"),
@@ -91,6 +94,12 @@ REIT_PEERS: dict[str, tuple[str, list[str]]] = {
     "data center": ("data-center REITs", ["EQIX", "DLR"]),
 }
 MAX_PEERS = 6
+# industries without a good ETF: an equal-weighted group of large peers. (low SIC, high SIC, label, symbols)
+SIC_PEERS: list[tuple[int, int, str, list[str]]] = [
+    (3826, 3826, "life-science tools", ["TMO", "DHR", "A", "WAT", "MTD", "BRKR"]),
+    (2835, 2835, "diagnostics", ["HOLX", "QDEL", "NTRA", "EXAS", "BIO", "TWST"]),
+    (8071, 8071, "lab services", ["LH", "DGX", "NTRA", "GH"]),
+]
 
 
 def sub_industry(sic: str, reit_kind: str | None = None, ticker: str = "") -> tuple[str, str, list[str]] | None:
@@ -104,6 +113,10 @@ def sub_industry(sic: str, reit_kind: str | None = None, ticker: str = "") -> tu
             return "REM", "mortgage REITs", ["REM"]
         if reit_kind in REIT_PEERS:
             label, syms = REIT_PEERS[reit_kind]
+            syms = [s for s in syms if s != ticker.upper()][:MAX_PEERS]
+            return "peers: " + ", ".join(syms), label, syms
+    for lo, hi, label, syms in SIC_PEERS:
+        if lo <= n <= hi:
             syms = [s for s in syms if s != ticker.upper()][:MAX_PEERS]
             return "peers: " + ", ".join(syms), label, syms
     for lo, hi, etf, label in SUB_RANGES:
@@ -125,9 +138,20 @@ def sector_for(sic: str) -> tuple[str, str] | None:
     return None
 
 
-def compare(stock_ret: float | None, sector_ret: float | None) -> str | None:
-    """'with' / 'worse' / 'better' over the same period, or None when either is unknown."""
-    if stock_ret is None or sector_ret is None:
+def compare(stock_1m: float | None, group_1m: float | None,
+            stock_3m: float | None = None, group_3m: float | None = None) -> str | None:
+    """'with' / 'worse' / 'better' / 'mixed', judged on 1 month AND 3 months together (1 month alone is
+    noise). None when the 1-month figures are unknown."""
+    if stock_1m is None or group_1m is None:
         return None
-    d = stock_ret - sector_ret
-    return "with" if abs(d) <= IN_LINE else ("worse" if d < 0 else "better")
+    d1 = stock_1m - group_1m
+    d3 = stock_3m - group_3m if stock_3m is not None and group_3m is not None else None
+    if d3 is None:
+        return "with" if abs(d1) <= IN_LINE else ("worse" if d1 < 0 else "better")
+    if abs(d1) <= IN_LINE and abs(d3) <= 1.6 * IN_LINE:
+        return "with"
+    if (d1 < -IN_LINE and d3 <= 0) or (d3 < -1.6 * IN_LINE and d1 <= 0):
+        return "worse"
+    if (d1 > IN_LINE and d3 >= 0) or (d3 > 1.6 * IN_LINE and d1 >= 0):
+        return "better"
+    return "mixed"

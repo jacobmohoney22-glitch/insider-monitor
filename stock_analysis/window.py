@@ -24,6 +24,9 @@ class Row:
     shares: float
     price: float | None
     new: bool                    # part of the filings that triggered this alert
+    in_history: bool = True      # also found in the company's Form 4 history (False: only in the alert so far)
+    post: float | None = None    # holdings on its ownership line after the row (alert rows only)
+    line: str = ""
 
     @property
     def usd(self) -> float:
@@ -88,18 +91,23 @@ def build_window(alert: Signal, trades: list[InsiderTrade], today: date, days: i
                 rows = ((b.date, b.shares, b.price),)
                 week = (date.fromisoformat(b.date) - timedelta(days=7)).isoformat()
                 skip |= {_key(me(b), t.date, t.shares, t.price) for t in own if t.date >= week}
-        for d, sh, px in rows:
+        for row in rows:
+            d, sh, px = row[:3]
+            post, line = (row[3], row[4]) if len(row) >= 5 else (None, "")
             k = _key(me(b), d, sh, px)
-            seen.setdefault(k, Row(b.name, me(b), b.role, d, float(sh), px, True))
+            seen.setdefault(k, Row(b.name, me(b), b.role, d, float(sh), px, True, False, post, line))
     names = {me(b): b for b in alert.buyers}
     for t in buys:
         who = ident(t)
         k = _key(who, t.date, t.shares, t.price)
-        if k in seen or k in skip:
+        if k in seen:
+            seen[k] = replace(seen[k], in_history=True)
+            continue
+        if k in skip:
             continue
         known = names.get(who)
         seen[k] = Row(known.name if known else t.owner, who, known.role if known else t.role,
-                      t.date, t.shares, t.price, False)
+                      t.date, t.shares, t.price, False, True)
     w.rows = sorted(seen.values(), key=lambda r: (r.date, r.name))
     by: dict[str, list[Row]] = {}
     for r in w.rows:

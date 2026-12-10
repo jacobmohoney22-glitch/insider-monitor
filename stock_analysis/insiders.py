@@ -47,6 +47,9 @@ def parse_form4_full(xml_bytes: bytes, accession: str = "", filing_date: str = "
     is_dir = _t(rel, "isDirector") in ("1", "true")
     is_ten = _t(rel, "isTenPercentOwner") in ("1", "true")
     role = (_t(rel, "officerTitle") or "Officer") if is_off else ("Director" if is_dir else ("10% owner" if is_ten else "Insider"))
+    other = _t(rel, "otherText")
+    if other and other.lower() not in role.lower():
+        role = f"{role}, {other}" if role != "Insider" else other
     name, cik = _t(o, "reportingOwnerId/rptOwnerName"), _t(o, "reportingOwnerId/rptOwnerCik")
     plan = _t(root, "aff10b5One") in ("1", "true")
     # shares held after this filing, per ownership line (direct, each trust/LLC/spouse line, ...)
@@ -70,7 +73,7 @@ def parse_form4_full(xml_bytes: bytes, accession: str = "", filing_date: str = "
         d = _t(tx, "transactionDate/value")[:10]
         if not shares or not d:
             continue
-        title = _line_key(tx)[0]
+        title, di, nature = _line_key(tx)
         same_security = [v for k, v in lines.items() if k[0] == title]
         out.append(InsiderTrade(
             owner=name, owner_cik=cik, role=role, is_officer=is_off, is_director=is_dir, is_ten_pct=is_ten,
@@ -79,7 +82,21 @@ def parse_form4_full(xml_bytes: bytes, accession: str = "", filing_date: str = "
             acquired=_t(tx, "transactionAmounts/transactionAcquiredDisposedCode/value") != "D",
             post_shares=_num(_t(tx, "postTransactionAmounts/sharesOwnedFollowingTransaction/value")),
             plan_10b5_1=plan, accession=accession,
-            holdings_after=sum(same_security) if same_security else None, filing_date=filing_date))
+            holdings_after=sum(same_security) if same_security else None, filing_date=filing_date,
+            line=di if di == "D" else f"I: {nature}", security=title))
+    # holdings-only rows ("H"): lines the person reported but did not trade on (e.g. a trust's shares),
+    # dated like the filing's last trade (they are "as of" the filing)
+    as_of = max((x.date for x in out), default="") or filing_date
+    for el in root.findall("nonDerivativeTable/nonDerivativeHolding"):
+        post = _num(_t(el, "postTransactionAmounts/sharesOwnedFollowingTransaction/value"))
+        if post is None:
+            continue
+        title, di, nature = _line_key(el)
+        out.append(InsiderTrade(
+            owner=name, owner_cik=cik, role=role, is_officer=is_off, is_director=is_dir, is_ten_pct=is_ten,
+            code="H", date=as_of, shares=0.0, price=None, acquired=True, post_shares=post,
+            plan_10b5_1=False, accession=accession, filing_date=filing_date,
+            line=di if di == "D" else f"I: {nature}", security=title))
     return out
 
 
@@ -104,7 +121,7 @@ def fetch_history(src, cik: str, subs: dict, today: date, months: int = 12, cap:
             continue
         read += 1
         for t in parsed:            # a 4/A re-reports the same trade: keep one
-            k = (t.owner_cik, t.code, t.date, t.shares, t.price)
+            k = (t.owner_cik, t.code, t.date, t.shares, t.price, t.line if t.code == "H" else "")
             if k not in seen:
                 seen.add(k)
                 trades.append(t)
@@ -171,20 +188,52 @@ class BuyerContext:
     plan_10b5_1: bool
 
 
+def _sec_word(title: str) -> str:
+    """'Common Stock, par value $0.001' -> 'common stock': titles vary between filings."""
+    return " ".join(re.sub(r"[^a-z ]", " ", (title or "").lower()).split()[:2])
+
+
+def holdings_on(own: list[InsiderTrade], asof: str, titles: set[str]) -> float | None:
+    """Total shares across ALL of the person's ownership lines (direct, each trust/LLC/spouse line) as of
+    `asof`, taking each line's latest reported figure from ANY of their filings. A filing often shows only
+    the line that traded (e.g. the trust), so one filing alone can understate what they hold."""
+    latest: dict[tuple, tuple] = {}
+    for t in own:
+        d = t.date or t.filing_date
+        if t.post_shares is None or not d or d > asof or (titles and _sec_word(t.security) not in titles):
+            continue
+        k = (_sec_word(t.security), t.line or "D")
+        cand = (d, t.code != "H", t.post_shares)          # same day: a trade row beats a holdings row
+        if k not in latest or cand > latest[k]:
+            latest[k] = cand
+    return sum(v[2] for v in latest.values()) if latest else None
+
+
 def buyer_contexts(signal: Signal, trades: list[InsiderTrade]) -> list[BuyerContext]:
     out = []
     for b in signal.buyers:
         own = [t for t in trades if (b.cik and t.owner_cik == b.cik) or t.owner.lower() == b.name.lower()]
         window = [t for t in own if t.code == "P" and t.date >= signal.first_date]
-        held = lambda t: t.holdings_after if t.holdings_after is not None else t.post_shares
-        after = max((t for t in window if held(t) is not None), key=lambda t: (t.date, held(t)), default=None)
         pct, new_pos = None, False
-        if after is not None:
-            before = held(after) - b.shares          # all lines (direct + trusts/LLCs), not just one
-            if before > 0:
-                pct = b.shares / before
-            else:
-                new_pos = True
+        lines_known = any(t.line for t in own)
+        if window and lines_known:
+            titles = {_sec_word(t.security) for t in window if t.security}
+            after = holdings_on(own, max(t.date for t in window), titles)
+            if after is not None:
+                before = after - b.shares
+                if before > 0.5:
+                    pct = b.shares / before
+                else:
+                    new_pos = True
+        elif window:                                   # older data without ownership lines
+            held = lambda t: t.holdings_after if t.holdings_after is not None else t.post_shares
+            last = max((t for t in window if held(t) is not None), key=lambda t: (t.date, held(t)), default=None)
+            if last is not None:
+                before = held(last) - b.shares
+                if before > 0:
+                    pct = b.shares / before
+                else:
+                    new_pos = True
         out.append(BuyerContext(
             name=b.name, role=b.role, pct_of_holdings=pct, new_position=new_pos,
             prior_buys=sum(1 for t in own if t.code == "P" and t.date < signal.first_date),
@@ -214,6 +263,10 @@ ROLE_POINTS = (   # (pattern, points, wording); the first match wins
 )
 
 
+MATERIAL_USD = 25_000
+OFFICER = re.compile(r"\b(ceo|cfo|coo|cio|chief|officer|president|vp|svp|evp|treasurer|controller)\b", re.I)
+
+
 def role_points(role: str, chair: str = "") -> tuple[int, str]:
     """Points for the most senior buyer. Chairman comes from the Form 4 title or from company filings
     (Form 4s often just say "Director")."""
@@ -238,11 +291,20 @@ def score_signal(signal: Signal, ctxs: list[BuyerContext], hist: HistoryStats | 
         pts += p
         why.append(f"{'+' if p >= 0 else ''}{p} {text}")
 
-    n = len({b.cik or b.name for b in signal.buyers})
+    # only buyers putting in real money count toward "several insiders" ($25K+, 10%+ more shares, or a new stake)
+    ctx_by = {id(b): c for b, c in zip(signal.buyers, ctxs)}
+    def material(b):
+        c = ctx_by.get(id(b))
+        return b.usd >= MATERIAL_USD or (c is not None and (c.new_position or (c.pct_of_holdings or 0) >= 0.10))
+    n_all = len({b.cik or b.name for b in signal.buyers})
+    n = len({b.cik or b.name for b in signal.buyers if material(b)})
+    small = f" ({n_all - n} small buyer{'s' if n_all - n > 1 else ''} not counted)" if n_all > n else ""
     if n >= 3:
-        add(25, f"{n} different insiders bought")
+        add(25, f"{n} insiders bought meaningful amounts{small}")
     elif n == 2:
-        add(15, "2 different insiders bought")
+        add(15, f"2 insiders bought meaningful amounts{small}")
+    elif n_all >= 2:
+        why.append(f"note: {n_all} buyers but only {n} bought $25K+ or added 10%+, so no multi-buyer bonus")
     usd = signal.total_usd
     for floor, p in ((1_000_000, 25), (250_000, 18), (100_000, 12), (25_000, 6)):
         if usd >= floor:
@@ -250,6 +312,8 @@ def score_signal(signal: Signal, ctxs: list[BuyerContext], hist: HistoryStats | 
             break
     roles = roles or {}
     ranked = [role_points(b.role, getattr(roles.get(b.name), "chair", "")) for b in signal.buyers]
+    if signal.buyers and max(r[0] for r in ranked) < 15 and not any(OFFICER.search(b.role or "") for b in signal.buyers):
+        add(-5, "no officers buying (directors / outside holders only)")
     if ranked:
         prio = lambda x: (x[0], "CEO" in x[1], "chair" in x[1])     # ties: CEO, then chairman, then CFO
         pts_role, words = max(ranked, key=prio)

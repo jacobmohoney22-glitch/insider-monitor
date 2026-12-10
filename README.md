@@ -72,9 +72,21 @@ python -m insider_monitor --dry-run
 
 ## Stock analysis (optional follow-up to each alert)
 
-After an insider alert is sent, the bot can send a second message: `📊 INSIDER ANALYSIS · TICKER`.
+With the analysis on, each company gets **one message**: the analysis replaces the plain alert and
+lists the buys itself. It is analysed before sending (about 20-50 seconds), up to `ANALYSIS_MAX_PER_RUN`
+companies per run; any company that can't be analysed in time gets its plain alert immediately and a
+`📊 Analysis (alert sent earlier)` follow-up in a later run, so an alert is never held back.
 It uses **free data only**: SEC EDGAR (filings, financials, Form 4 history) and free price feeds
 (Stooq, with Yahoo as a fallback). It ships **switched off**.
+
+**`DETAIL=compact` (default)** sends about 10-14 lines: what triggered it; one header line (checklist
+result, buy score, risk score, volatility, stop); ⛔ red flags and ⚠️ failed checks only (passing checks
+are implied); one line per insider (role, amount @ price, dates, % added to holdings, 1st/Nth buy in 12
+months, "Xd after [news]"; • new in this alert, ◦ earlier in the window); price vs the insiders' blend and
+vs the most senior buyer; returns vs the industry group and the sector fund (1m/3m/1y); company figures
+and valuation; the risk flags with points; one line of levels; SEC-to-send time and Form 4 links.
+No disclaimers, score breakdowns or data-source notes (those go to the analysis log). A ⚠️ appears if the
+price is stale (a whole trading day missing). **`DETAIL=full`** sends the long report below (debugging).
 
 What the report contains
 0. **Checklist** (at the top): one line, `CLEAN`, `MIXED` or `RED FLAGS`, plus eight checks marked
@@ -105,12 +117,22 @@ What the report contains
    "Director", so recent press releases (8-K exhibit 99) are read for "Chairman", and for board seats
    that came with an investment deal (shown as a note: that buyer may represent a major investor).
    **Routine buyers** (3+ earlier buys in 12 months, each adding under 1% to holdings) lose 10 points.
+   The "several insiders" bonus only counts buyers who put in $25K+, added 10%+ to their holdings or
+   took a new stake; buying by directors / outside holders only (no officers or chair) loses 5 points.
+   Chairs are found from the Form 4 title/"other" text, recent press releases (nicknames like "Bill"
+   included) and the latest proxy statement; committee chairs and other people's titles in tables are
+   ignored. Holdings % counts every ownership line (direct, trusts, LLCs) from all of the person's filings.
+   Timing is checked for every insider in the window: news (deals, a CEO/CFO exit) in the 10 days before
+   their own first buy, and a 5-day run-up of 8%+.
    A 📰 line shows company news in the 10 days before the buy.
 2. **Company**: revenue, profit, cash flow, cash vs debt, share count vs a year ago (catches mergers
    and offerings), profit over the last 12 months, recent 8-K events (deals, acquisitions, delisting or
    "don't rely on prior financials" notices). Officer-change 8-Ks (item 5.02) are read: only a CEO or
    CFO leaving is a red flag; appointments, role changes, retirements and board changes are labelled as
-   such, and contract wording ("good reason" definitions) is ignored. When an acquisition or new debt
+   such, and contract wording ("good reason" definitions) is ignored. An orderly exit ("left for another
+   role", outlook reaffirmed) is a +4 flag; a removal or an unexplained resignation is a red flag. An
+   auditor dismissal is a red flag when a late filing, restatement or going-concern doubt came in the year
+   before it. Listing check: price under $1, Nasdaq equity under $2.5M, or a deficiency notice (8-K 3.01). When an acquisition or new debt
    was filed after the latest balance sheet, those figures are marked **STALE**. Dividend cuts and
    withdrawn guidance are shown.
 3. **Stock**: price, market cap, 52-week range, returns vs the market and vs its sector ETF (1m, 3m, 1y),
@@ -124,7 +146,7 @@ What the report contains
    plus a risk-budget multiplier. These are mechanical risk-management levels, **not forecasts or advice**.
 
 Turn it on: repository variable `ANALYSIS_ENABLED` = `true`.
-Optional variables: `ANALYSIS_WINDOW_DAYS` (default 30), `ANALYSIS_MAX_PER_RUN` (default 3), `ACCOUNT_SIZE` (enables share counts),
+Optional variables: `DETAIL` (compact or full), `ANALYSIS_WINDOW_DAYS` (default 30), `ANALYSIS_MAX_PER_RUN` (default 3), `ACCOUNT_SIZE` (enables share counts),
 `RISK_PER_TRADE_PCT` (default 1), `MAX_LOSS_PCT` (default 15), `ATR_STOP_MULT` (default 2.5).
 
 Try it on any ticker first: Actions > **Analyze a stock** > Run workflow (leave Dry run ticked to

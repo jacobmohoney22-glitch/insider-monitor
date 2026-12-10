@@ -39,15 +39,15 @@ def test_officer_change_labels_on_real_filings(name, expect):
 def test_roles_from_press_releases():
     docs = [("2026-08-05", txt("xrn_ex99_2026-08-05.txt")), ("2026-11-04", txt("xrn_ex99_2026-11-04.txt"))]
     fitz = find_roles("Fitzgerald Charles", docs)
-    assert fitz.chair == "Chairman" and "Series C Preferred" in fitz.investor
+    assert fitz.chair == "Chair" and "Series C Preferred" in fitz.investor
     decker = find_roles("Decker Mark Okey Jr", docs)            # "...Committee Chair Mark Decker, Jr." is not him
     assert decker.chair == "" and decker.investor == ""
-    assert find_roles("Borba George A Jr", [("2026-11-19", txt("cvbf_ex99_2026-11-19.txt"))]).chair == "Chairman"
+    assert find_roles("Borba George A Jr", [("2026-11-19", txt("cvbf_ex99_2026-11-19.txt"))]).chair == "Chair"
     assert name_parts("HAWKINS PHILIP L") == ("Philip", "Hawkins") and name_parts("Borba George A Jr") == ("George", "Borba")
 
 
 def test_role_points():
-    assert role_points("Director", "Chairman") == (20, "the chairman")
+    assert role_points("Director", "Chair") == (20, "the chair")
     assert role_points("CEO and President, Director") == (20, "the CEO")
     assert role_points("Chief Investment Officer")[0] == 15
     assert role_points("Director") == (10, "an officer or director")
@@ -61,9 +61,9 @@ def test_routine_buyer_scores_lower():
     routine, why = score_signal(sig, [ctx(prior_buys=4, pct_of_holdings=0.005)], FULL)
     assert any("routine buying" in w and "buy #5" in w for w in why)
     assert routine == base - 10 - 10                      # loses the first-buy bonus and takes the routine penalty
-    roles = {"Borba George A Jr": NS(chair="Chairman", investor="")}
+    roles = {"Borba George A Jr": NS(chair="Chair", investor="")}
     s, why = score_signal(sig, [ctx(prior_buys=4, pct_of_holdings=0.005)], FULL, roles=roles)
-    assert s == routine + 10 and any("+20 the chairman" in w for w in why)
+    assert s == routine + 10 + 5 and any("+20 the chair" in w for w in why)      # chair: +10 more, no director-only -5
 
 
 # ---------- items 3 and 4: stale figures, merger share count, REIT valuation, dividend ----------
@@ -175,7 +175,7 @@ def test_window_score_includes_the_ceo():
     w = build_window(REI_ALERT, REI_HISTORY, date(2026, 12, 9), days=30)
     alert_score, _ = score_signal(REI_ALERT, [ctx()] * 3, FULL)
     window_score, why = score_signal(w.signal, [ctx()] * 4, FULL)
-    assert any("+20 the CEO is buying" in x for x in why) and any("4 different insiders" in x for x in why)
+    assert any("+20 the CEO is buying" in x for x in why) and any("4 insiders bought meaningful amounts" in x for x in why)
     assert window_score > alert_score
 
 
@@ -209,3 +209,15 @@ def test_alert_buyer_without_sec_id_matches_history_by_name():
     hist = [_trade("Borba George A Jr", "0001195959", "Director", "2026-12-04", 24227, 20.63)]
     w = build_window(Signal("CVBF", buyers=[borba]), hist, date(2026, 12, 9))
     assert len(w.signal.buyers) == 1 and len(w.rows) == 1 and w.rows[0].new
+
+
+def test_small_lots_do_not_earn_the_multi_buyer_bonus():
+    """ELWT: three directors, $46K in total, one of them in 500-share lots."""
+    sig = Signal("ELWT", buyers=[Buyer("Berk", "1", "Director", 10797, 3.25, 35_078, "2026-12-04"),
+                                 Buyer("Barton", "2", "Director", 2500, 3.11, 7_765, "2026-12-08"),
+                                 Buyer("Third", "3", "Director", 1000, 3.20, 3_200, "2026-11-28")])
+    s, why = score_signal(sig, [ctx(pct_of_holdings=0.05)] * 3, FULL)
+    assert not any("insiders bought meaningful" in w for w in why) and any("no multi-buyer bonus" in w for w in why)
+    assert any("no officers buying" in w for w in why)
+    s2, why2 = score_signal(sig, [ctx(pct_of_holdings=0.05), ctx(pct_of_holdings=0.40), ctx(new_position=True)], FULL)
+    assert any("3 insiders bought meaningful amounts" in w for w in why2)          # 10%+ or new stake counts

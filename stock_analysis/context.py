@@ -21,7 +21,7 @@ NEWS_ITEMS = {"1.01": "material agreement (deal) signed", "1.02": "material agre
               "2.05": "restructuring", "2.06": "impairment", "3.02": "unregistered share sale",
               "5.01": "change in control", "5.02": "executive / board change", "7.01": "investor update / press release",
               "8.01": "company announcement"}
-DEAL_ITEMS = {"1.01", "2.01", "5.01", "7.01", "8.01"}      # news that can move a stock on its own
+DEAL_ITEMS = {"1.01", "2.01", "5.01", "8.01"}              # news that can move a stock on its own
 PRESS_ITEMS = {"2.02", "7.01", "8.01", "5.02", "1.01"}     # 8-Ks that usually carry a press release (exhibit 99)
 CHANGE_ITEMS = {"2.01": "acquisition or sale completed", "2.03": "new debt", "3.02": "unregistered share sale",
                 "5.01": "change in control"}
@@ -36,6 +36,7 @@ def sentences(t: str) -> list[str]:
 
 def text_of(doc: str) -> str:
     t = html.unescape(re.sub(r"<[^>]+>", " ", doc or ""))
+    t = re.sub(r"[\u200b\u200c\u200d\ufeff]", " ", t)          # zero-width spaces used as table padding
     return re.sub(r"\s+", " ", t)
 
 
@@ -81,10 +82,20 @@ class NewsCheck:
 
     @property
     def deal_news(self) -> bool:
-        return any(w != NEWS_ITEMS["2.02"] and w != NEWS_ITEMS["5.02"] for _, w in self.events)
+        """News that can move a stock by itself: deals, announcements, a CEO/CFO leaving (not routine
+        earnings or board changes)."""
+        routine = {NEWS_ITEMS["2.02"], NEWS_ITEMS["5.02"], NEWS_ITEMS["7.01"]}
+        return any(w not in routine and not re.search(r"^(New |Director )", w) or key_exit(w)
+                   for _, w in self.events)
 
 
-def news_before(subs: dict, first_buy: str, bars, days: int = 10) -> NewsCheck:
+def key_exit(label: str) -> bool:
+    return bool(re.search(r"\b(CEO|CFO)\b.*\b(left|resigned|removed|retiring)", label or ""))
+
+
+def news_before(subs: dict, first_buy: str, bars, days: int = 10, labels: dict | None = None) -> NewsCheck:
+    """`labels` maps (date, item) to what the 8-K text actually said (e.g. "CEO left for another role")."""
+    labels = labels or {}
     out = NewsCheck()
     if not first_buy:
         return out
@@ -97,7 +108,7 @@ def news_before(subs: dict, first_buy: str, bars, days: int = 10) -> NewsCheck:
             code = code.strip()
             if code in NEWS_ITEMS and (d, code) not in seen:
                 seen.add((d, code))
-                out.events.append((d, NEWS_ITEMS[code]))
+                out.events.append((d, labels.get((d, code), NEWS_ITEMS[code])))
     out.events.sort(reverse=True)
     if bars:
         before = [b for b in bars if b.date < first_buy]
@@ -136,13 +147,31 @@ def name_parts(form4_name: str) -> tuple[str, str] | None:
     return toks[1].title(), toks[0].title()
 
 
-_CHAIR_AFTER = re.compile(r"^[\s,]*(?:(?:jr|sr|ii|iii|iv)\.?[\s,]*)?(?:(?:the\s+)?(?:company'?s\s+|our\s+)?)"
+# nicknames used in press releases ("said Bill Donnelly, Chair of the Board")
+NICKNAMES = {"william": ["bill", "will", "billy"], "robert": ["bob", "rob", "bobby"], "james": ["jim", "jimmy", "jamie"],
+             "michael": ["mike"], "thomas": ["tom"], "richard": ["rick", "dick", "rich"], "david": ["dave"],
+             "joseph": ["joe"], "christopher": ["chris"], "daniel": ["dan"], "stephen": ["steve"], "steven": ["steve"],
+             "edward": ["ed", "ted"], "jeffrey": ["jeff"], "anthony": ["tony"], "kenneth": ["ken"],
+             "lawrence": ["larry"], "patrick": ["pat"], "matthew": ["matt"], "andrew": ["andy", "drew"],
+             "ronald": ["ron"], "donald": ["don"], "gregory": ["greg"], "timothy": ["tim"], "nicholas": ["nick"],
+             "benjamin": ["ben"], "samuel": ["sam"], "charles": ["chuck", "charlie"], "frederick": ["fred"],
+             "katherine": ["kate", "kathy", "katie"], "elizabeth": ["liz", "beth", "betsy"], "susan": ["sue"],
+             "jennifer": ["jen", "jenny"], "margaret": ["peggy", "maggie"], "patricia": ["pat", "patty"]}
+_CHAIR_AFTER = re.compile(r"^[\s,]*(?:(?:jr|sr|ii|iii|iv)\.?[\s,]*)?(?:\d{2}[\s,]+)?(?:(?:the\s+)?(?:company'?s\s+|our\s+)?)"
                           r"(?:(executive|non-executive|independent)\s+)?(chair(?:man|woman|person)?)\b"
                           r"(?!\s+of\s+the\s+(?!boards?\b)[\w&,\s]{0,40}?committee)", re.I)
 # title BEFORE the name only in unambiguous forms ("Chairman of the Board, Jane Doe", "Executive Chairman Jane
 # Doe"); a bare "Chair Jane Doe" is usually the end of the previous person's "Audit Committee Chair" in a table
+# "...Donnelly has served as Chair of the Board since March 2025", "...currently serves as Chair of our Board"
+_CHAIR_SERVES = re.compile(r"^[^.;]{0,60}?\b(?:serves|served|serving|appointed|named|elected)\s+as\s+(?:the\s+|our\s+)?"
+                           r"(?:(executive|non-executive|independent)\s+)?chair(?:man|woman|person)?"
+                           r"(?:\s+of\s+(?:the|our)\s+board(?:\s+of\s+directors)?)?\b"
+                           r"(?!\s+of\s+(?:the\s+)?board\s+of\s+directors\s+of\b)(?!\s+of\s+[A-Z])"
+                           r"(?!\s+of\s+the\s+(?!boards?\b)[\w&,\s]{0,40}?committee)", re.I)
 _CHAIR_BEFORE = re.compile(r"(?<!vice )(?<!vice-)\b(?:(executive)\s+chair(?:man|woman|person)?|"
-                           r"chair(?:man|woman|person)?\s+of\s+the\s+boards?(?:\s+of\s+directors)?|board\s+chair)[\s,]*$", re.I)
+                           r"chair(?:man|woman|person)?\s+of\s+the\s+boards?(?:\s+of\s+directors)?|board\s+chair)\s*,\s*$", re.I)
+# (a comma is required: in a table "Jeffrey Busch 68 Chairman of the Board Mark Decker" the title belongs
+#  to the person BEFORE it)
 _INVESTOR = re.compile(
     r"\b(designee|designated by|nominated by|nominee of|board (?:nomination|designation) right|investor rights agreement|"
     r"in connection with (?:the |its |their |such )?(?:issuances?|investment|purchase|financing|private placement|"
@@ -163,17 +192,24 @@ def find_roles(form4_name: str, texts: list[tuple[str, str]]) -> RoleInfo:
     if not np_:
         return info
     first, last = np_
-    full = re.compile(rf"\b{re.escape(first)}\s+(?:[A-Z]\.?\s+){{0,2}}{re.escape(last)}\b", re.I)
+    firsts = [first] + [n.title() for n in NICKNAMES.get(first.lower(), [])]
+    alt = "|".join(re.escape(f) for f in firsts)
+    full = re.compile(rf"\b(?:{alt})\s+(?:[A-Z]\.?\s+){{0,2}}{re.escape(last)}\b", re.I)
     short = re.compile(rf"\b(?:Mr|Ms|Mrs|Dr)\.?\s+{re.escape(last)}\b")
     for _, t in sorted(texts, reverse=True):
         for m in full.finditer(t):
             if not info.chair:
-                after = _CHAIR_AFTER.match(t[m.end():m.end() + 80])
+                tail = t[m.end():m.end() + 140]
+                after = _CHAIR_AFTER.match(tail[:80])
+                if after and not re.match(r"\s+of\s+the\s+boards?\b", tail[after.end():], re.I) \
+                        and re.search(r"\b(committee|member)\b", tail[after.end():after.end() + 45], re.I):
+                    after = None              # a committee table: "Carla T. Tharp Chair Member AUDIT COMMITTEE"
                 before = _CHAIR_BEFORE.search(t[max(0, m.start() - 60):m.start()])
-                hit = after or before
+                serves = _CHAIR_SERVES.match(t[m.end():m.end() + 160])
+                hit = after or before or serves
                 if hit:
                     kind = (hit.group(1) or "").lower()
-                    info.chair = {"executive": "Executive Chairman"}.get(kind, "Chairman")
+                    info.chair = "Executive Chair" if kind == "executive" else "Chair"
         if not info.investor:
             for s in sentences(t):
                 if len(s) < 700 and (full.search(s) or short.search(s)) and _INVESTOR.search(s) \

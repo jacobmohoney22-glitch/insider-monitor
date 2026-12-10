@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from .events import Event
@@ -118,6 +119,10 @@ def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
             flag(5, f"Revenue fell {abs(f.rev_growth):.0%} last fiscal year")
         if f.q_rev_yoy is not None and f.q_rev_yoy < -0.10:
             flag(4, f"Latest quarter revenue down {abs(f.q_rev_yoy):.0%} year over year")
+    for e in events:          # an orderly CEO/CFO exit (left for another job) still adds some uncertainty
+        if e.severity == "watch" and re.search(r"\b(CEO|CFO)\b.*\b(left|resigned|retiring)", e.label):
+            flag(4, f"{e.label} ({e.date})")
+            break
     reds = [e for e in events if e.severity == "red"]
     if reds:
         flag(min(24, 12 * len(reds)), "Red-flag filings: " + "; ".join(sorted({f"{e.label} ({e.date})" for e in reds})[:3]))

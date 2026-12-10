@@ -151,6 +151,12 @@ _SUDDEN = re.compile(r"effective immediately|with immediate effect", re.I)
 # the item's own title ("Item 5.02 Departure of Directors or Certain Officers; Election of Directors; ...")
 _HEADING = re.compile(r"departure of directors or (certain )?(principal )?officers|item\s*5\.02", re.I)
 KEY_OFFICERS = ("CEO", "CFO")                    # only these leaving is a red flag
+# why they left: for another job (orderly) vs. removed / no reason / immediate
+_FOR_ROLE = re.compile(r"accept\w*\s+(?:another|an|a new|a)\s+(?:\w+\s+)?(?:opportunity|position|role)|"
+                       r"to pursue (?:other|another|a new|new)|another (?:opportunity|position|role)|"
+                       r"(?:new|another) (?:role|position) (?:at|with)", re.I)
+_REMOVED = re.compile(r"\b(terminat\w*|removed|dismiss\w*|for cause)\b", re.I)
+REAFFIRM = re.compile(r"\breaffirm\w*[^.;]{0,80}\b(outlook|guidance)|\b(outlook|guidance)[^.;]{0,40}\breaffirmed", re.I)
 
 
 def _roles_near(x: str, at: int, end: int) -> list[str]:
@@ -240,7 +246,14 @@ def classify_officer_change(doc: str) -> tuple[str, str] | None:
     if top(leaving):
         who = " and ".join(top(leaving)[:2])
         key = set(KEY_OFFICERS) & set(leaving)
-        return (f"{who} resigned or was removed" + (" (effective immediately)" if sudden else ""),
+        text = " ".join(_sentences(doc))
+        reaffirmed = ", outlook reaffirmed" if REAFFIRM.search(text) else ""
+        if _FOR_ROLE.search(text) and not _REMOVED.search(text):
+            calm = " (no disagreement)" if re.search(r"not (?:the result of|related to|due to) any disagreement", text, re.I) else ""
+            return f"{who} left for another role{calm}{reaffirmed}", "watch"
+        if _REMOVED.search(text) and not re.search(r"without cause|for good reason", text, re.I):
+            return f"{who} removed{' (effective immediately)' if sudden else ''}{reaffirmed}", "red" if key else "watch"
+        return (f"{who} resigned, no reason given" + (" (effective immediately)" if sudden else "") + reaffirmed,
                 "red" if key else "watch")
     if top(retiring):
         return f"{' and '.join(top(retiring)[:2])} retiring", "watch"

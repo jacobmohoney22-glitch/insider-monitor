@@ -15,6 +15,7 @@ analysis log, so the rule can be measured on new alerts.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 
 OK, WARN, STOP, INFO = "ok", "warn", "stop", "info"     # INFO lines are shown and logged, never counted
 ICON = {OK: "✅", WARN: "⚠️", STOP: "⛔", INFO: "ℹ️"}
@@ -64,6 +65,72 @@ def insider_price(signal) -> float | None:
     return sum(b.usd for b in priced) / shares if priced and shares > 0 else None
 
 
+def short_name(form4_name: str) -> str:
+    """'DONNELLY WILLIAM P' -> 'Donnelly W'."""
+    toks = [t for t in (form4_name or "").replace(",", " ").split() if t.lower().strip(".") not in ("jr", "sr", "ii", "iii")]
+    if not toks:
+        return form4_name
+    return toks[0].title() + (f" {toks[1][0].upper()}" if len(toks) > 1 else "")
+
+
+def md(d: str) -> str:
+    """'2026-11-18' -> '11/18'."""
+    try:
+        return f"{int(d[5:7])}/{int(d[8:10])}"
+    except (ValueError, IndexError):
+        return d
+
+
+def top_buyer(rep):
+    """(buyer, label) of the most senior buyer in the window (ties: the bigger buy)."""
+    from .insiders import role_points
+    roles = getattr(rep, "roles", {}) or {}
+    best = None
+    for b in rep.signal.buyers:
+        pts, words = role_points(b.role, getattr(roles.get(b.name), "chair", ""))
+        key = (pts, "CEO" in words, "chair" in words, b.usd)
+        if best is None or key > best[0]:
+            best = (key, b, words)
+    return (best[1], best[2]) if best else (None, "")
+
+
+def news_hit(nc):
+    """The news a buy came after: a CEO/CFO exit first, else deal-type news. (date, label) or None."""
+    from .context import key_exit
+    hit = [(d, w) for d, w in nc.events if key_exit(w)] or \
+          [(d, w) for d, w in nc.events if nc.deal_news and not w.startswith(("New ", "Director ", "earnings", "investor update"))]
+    return hit[0] if hit else None
+
+
+def timing_flags(rep) -> list[str]:
+    """Insiders who bought soon after deal news / a CEO-CFO exit, or after the stock had already run up.
+    Insiders reacting to the same news are grouped: 'Fitzgerald, Hawkins +2 1-3d after deal signed 12/1'."""
+    news: dict[tuple, list] = {}
+    runs = []
+    for b, first, nc in getattr(rep, "timing", None) or []:
+        hit = news_hit(nc)
+        if hit:
+            try:
+                days = (date.fromisoformat(first) - date.fromisoformat(hit[0])).days
+            except ValueError:
+                days = None
+            news.setdefault(hit, []).append((short_name(b.name), days))
+        if nc.prior_ret is not None and nc.prior_ret >= 0.08:
+            runs.append((short_name(b.name), nc.prior_ret))
+    out = []
+    names = lambda xs: ", ".join(xs[:2]) + (f" +{len(xs) - 2}" if len(xs) > 2 else "")
+    for (d, w), who in news.items():
+        ds = sorted(x for _, x in who if x is not None)
+        span = (f"{ds[0]}d" if ds[0] == ds[-1] else f"{ds[0]}-{ds[-1]}d") if ds else ""
+        out.append(f"{names([n for n, _ in who])} {span} after {w} ({md(d)})".replace("  ", " "))
+    if runs:
+        lo, hi = min(r for _, r in runs), max(r for _, r in runs)
+        rng = f"{lo:+.0%}" if round(lo, 2) == round(hi, 2) else f"{lo:+.0%} to {hi:+.0%}"
+        who = "all" if len(runs) == len(getattr(rep, "timing", [])) and len(runs) > 1 else names([n for n, _ in runs])
+        out.append(f"Px {rng} in 5d before ({who})")
+    return out
+
+
 def decide(rep) -> Verdict:
     sig, s, r, lv = rep.signal, rep.stats, rep.risk, rep.levels
     checks: list[Check] = []
@@ -102,11 +169,16 @@ def decide(rep) -> Verdict:
             d = s.price / bp - 1
             if abs(d) > DATA_MISMATCH:
                 checks.append(Check("Entry price", STOP, f"{d:+.0%} vs insiders' ${bp:,.2f}: possible split or bad data"))
-            elif d > RAN_UP:
-                checks.append(Check("Entry price", WARN, f"already {d:.0%} above what insiders paid (${bp:,.2f})"))
             else:
-                where = "below" if d < 0 else "above"
-                checks.append(Check("Entry price", OK, f"{abs(d):.0%} {where} what insiders paid (${bp:,.2f})"))
+                # also vs the most senior buyer's own price: a blend can hide that they paid much less
+                tb, words = top_buyer(rep) if getattr(rep, "roles", None) is not None else (None, "")
+                td = s.price / tb.price - 1 if tb is not None and tb.price else None
+                top_txt = f"; {td:+.0%} vs {words.replace('the ', '')}'s ${tb.price:,.2f}" if td is not None and len(sig.buyers) > 1 else ""
+                if d > RAN_UP or (td is not None and td > RAN_UP):
+                    checks.append(Check("Entry price", WARN, f"Px {d:+.0%} vs insiders' ${bp:,.2f}{top_txt}"))
+                else:
+                    where = "below" if d < 0 else "above"
+                    checks.append(Check("Entry price", OK, f"{abs(d):.0%} {where} what insiders paid (${bp:,.2f}){top_txt}"))
 
         if s is not None:
             # 4. short-term trend
@@ -127,7 +199,11 @@ def decide(rep) -> Verdict:
     if rep.issuer_type != "fund_or_trust":
         # 7. timing: did the insiders buy after company news the market had already reacted to?
         news = getattr(rep, "news", None)
-        if news is not None:
+        if getattr(rep, "timing", None):
+            flags = timing_flags(rep)
+            checks.append(Check("Timing", WARN, "; ".join(flags)) if flags else
+                          Check("Timing", OK, "no deal news, CEO/CFO exit or run-up before any insider's buy"))
+        elif news is not None:
             move = f"; stock {news.prior_ret:+.0%} in the 5 trading days before" if news.prior_ret is not None else ""
             if news.events:
                 what = ", ".join(f"{w} ({d})" for d, w in news.events[:2])
@@ -138,6 +214,9 @@ def decide(rep) -> Verdict:
                     checks.append(Check("Timing", OK, f"bought after {what} (a normal trading window){move}"))
             else:
                 checks.append(Check("Timing", OK, f"no company news in the 10 days before the buy{move}"))
+        listing = getattr(rep, "listing", None) or []
+        if listing:
+            checks.append(Check("Listing", WARN, "; ".join(listing)))
         # 8. company in transition: deals or new debt since the balance sheet, dividend cut, guidance cut
         found = []
         f = getattr(rep, "fundamentals", None)
@@ -160,10 +239,10 @@ def decide(rep) -> Verdict:
     if s is not None and getattr(rep, "sector", None):
         from .sector import compare
         etf, label, e = rep.sector
-        how = compare(s.ret_1m, e.ret_1m)
+        how = compare(s.ret_1m, e.ret_1m, getattr(s, "ret_3m", None), getattr(e, "ret_3m", None))
         if how:
             note = {"with": "moving with its sector", "worse": "falling behind its sector",
-                    "better": "beating its sector"}[how]
+                    "better": "beating its sector", "mixed": "mixed vs its sector"}[how]
             checks.append(Check("Sector", INFO, f"1m {s.ret_1m:+.0%} vs {label} ({etf}) {e.ret_1m:+.0%}: {note}"))
 
     if any(c.status == STOP for c in checks):

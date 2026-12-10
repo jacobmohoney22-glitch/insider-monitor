@@ -21,6 +21,8 @@ class Purchase:
     price: float | None
     value: float
     filed_at: str = ""    # when the SEC accepted the filing (from the feed), ISO 8601
+    post_shares: float | None = None   # shares held on this ownership line after the row
+    own_line: str = ""                 # "D" or "I: <nature>" (e.g. "I: By Trust")
 
 
 def _strip_ns(root: ET.Element) -> None:
@@ -45,7 +47,10 @@ def _role(owner: ET.Element) -> str:
         parts.append("Director")
     if _txt(rel, "isTenPercentOwner") in ("1", "true"):
         parts.append("10% owner")
-    return ", ".join(parts) or _txt(rel, "otherText") or "Insider"
+    other = _txt(rel, "otherText")
+    if other and other.lower() not in ", ".join(parts).lower():
+        parts.append(other)                  # e.g. "Chair of the Board", "Executive Chairman"
+    return ", ".join(parts) or "Insider"
 
 
 def parse_form4(xml_bytes: bytes, accession: str = "", index_url: str = "",
@@ -90,10 +95,16 @@ def parse_form4(xml_bytes: bytes, accession: str = "", index_url: str = "",
         tx_date = _txt(tx, "transactionDate/value")[:10]
         if not tx_date or shares <= 0:
             continue
+        try:
+            post = float(_txt(tx, "postTransactionAmounts/sharesOwnedFollowingTransaction/value"))
+        except ValueError:
+            post = None
+        di = _txt(tx, "ownershipNature/directOrIndirectOwnership/value").upper() or "D"
+        line = di if di == "D" else f"I: {_txt(tx, 'ownershipNature/natureOfOwnership/value')}"
         # same trade re-reported in a 4/A collapses onto the same uid
         uid = hashlib.sha1(
             f"{issuer_cik}|{insider_key}|{tx_date}|{shares}|{price}".encode()).hexdigest()[:16]
         out.append(Purchase(uid, accession, index_url, issuer_cik, issuer_name, ticker,
                             insider, insider_key, role, tx_date, shares, price,
-                            shares * price if price is not None else 0.0, filed_at))
+                            shares * price if price is not None else 0.0, filed_at, post, line))
     return out

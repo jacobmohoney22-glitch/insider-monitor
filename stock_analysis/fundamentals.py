@@ -16,7 +16,7 @@ EQUITY = ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableT
 # Debt. "Total" tags already include the current portion, so they are never added to DEBT_CUR.
 DEBT_TOTAL = ["LongTermDebt", "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
               "DebtAndCapitalLeaseObligations", "DebtLongtermAndShorttermCombinedAmount"]
-DEBT_NC = ["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"]
+DEBT_NC = ["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations", "LongTermLineOfCredit", "LineOfCredit"]
 DEBT_CUR = ["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"]
 SHORT_BORROW = ["ShortTermBorrowings", "CommercialPaper"]
 SHORT_INV = ["ShortTermInvestments", "MarketableSecuritiesCurrent", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"]
@@ -119,7 +119,8 @@ def quarter_yoy(facts: dict, tags: list[str]) -> tuple[str, float] | None:
         latest = by_end[max(by_end)]
         for end, e in by_end.items():
             if abs(_days(end, latest["end"]) - 365) <= 20 and e["val"] > 0:
-                return latest["end"], latest["val"] / e["val"] - 1
+                yoy = latest["val"] / e["val"] - 1
+                return (latest["end"], yoy) if yoy > -0.95 else None     # ~-100%: a tag change, not real
     return None
 
 

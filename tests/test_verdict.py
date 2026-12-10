@@ -42,7 +42,7 @@ def test_red_flags_block():
 
 def test_entry_price_wording():
     by = {c.name: c for c in decide(rep(price=24.0)).checks}
-    assert by["Entry price"].status == "warn" and "20% above" in by["Entry price"].text
+    assert by["Entry price"].status == "warn" and "Px +20% vs insiders' $20.00" in by["Entry price"].text
     by = {c.name: c for c in decide(rep(price=18.0)).checks}
     assert by["Entry price"].status == "ok" and "10% below" in by["Entry price"].text
 

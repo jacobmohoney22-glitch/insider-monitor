@@ -56,6 +56,9 @@ class Report:
     guidance: tuple[str, str] | None = None              # (date, sentence) guidance withdrawn or lowered
     reit_kind: str | None = None
     window: Window | None = None                         # every open-market buy in the look-back window
+    timing: list = field(default_factory=list)           # (buyer, first buy date in window, NewsCheck) per insider
+    listing: list[str] = field(default_factory=list)     # exchange-listing problems (price, equity, deficiency notice)
+    exchanges: list[str] = field(default_factory=list)
     price_provider: str = ""
     events: list[Event] = field(default_factory=list)
     history: HistoryStats | None = None
@@ -104,12 +107,15 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
     # --- stage 1: the buy ---------------------------------------------------------------
     trades, listed, failed, covered = guard("Form 4 history", lambda: fetch_history(
         src, cik, subs, today, acfg.history_months, acfg.history_cap), ([], 0, 0, None))
+    if signal.buyers:
+        rep.window = build_window(signal, trades, today, acfg.window_days,
+                                  history_ok=bool(listed and failed < listed))
+        signal = rep.signal = rep.window.signal          # score and show the whole window, not just this alert
+        # buys in this alert that the SEC's filing list doesn't show yet join the history, so every
+        # number (90-day buyers, holdings, window) comes from the same set of transactions
+        trades = trades + [alert_trade(r) for r in rep.window.rows if r.new and not r.in_history]
     rep.history = summarize(trades, today, listed, failed, covered)
     if signal.buyers:
-        h = rep.history
-        rep.window = build_window(signal, trades, today, acfg.window_days,
-                                  history_ok=bool(h and h.filings and h.failed < h.filings))
-        signal = rep.signal = rep.window.signal          # score and show the whole window, not just this alert
         rep.contexts = buyer_contexts(signal, trades)
     if rep.issuer_type == "fund_or_trust":
         if signal.buyers:
@@ -169,8 +175,24 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
                     if x:
                         press.append((d, text_of(x)))
         docs += press
+        # the latest proxy statement lists every director's board title ("Chair of the Board")
+        proxy = max(((d, a, p) for d, f_, a, p in zip(rec.get("filingDate", []), rec.get("form", []),
+                                                      rec.get("accessionNumber", []), rec.get("primaryDocument", []))
+                     if f_ in ("DEF 14A", "DEFM14A") and d >= (today - timedelta(days=460)).isoformat() and p), default=None)
+        if proxy and signal.buyers:
+            x = guard("proxy statement", lambda: src.filing_text(cik, proxy[1], proxy[2]))
+            if x:
+                docs.append((proxy[0], text_of(x)))
     rep.roles = {b.name: find_roles(b.name, docs) for b in signal.buyers}
     rep.guidance = guidance_change(press)
+    # a CEO exit announced with "outlook reaffirmed" in the same-day press release
+    from .events import REAFFIRM
+    for i, e in enumerate(rep.events):
+        if e.form == "8-K 5.02" and "outlook reaffirmed" not in e.label and re.search(r"\b(CEO|CFO)\b", e.label) \
+                and any(d == e.date and REAFFIRM.search(x) for d, x in press):
+            rep.events[i] = Event(e.date, e.form, e.label + ", outlook reaffirmed", e.severity, e.accession, e.doc)
+    rep.events = auditor_in_context(rep.events, subs, rep.going_concern, today)
+    rep.exchanges = [str(x) for x in (subs.get("exchanges") or []) if x]
     if rep.sic == "6798":
         rep.reit_kind = reit_type(report_text)
     if signal.buyers:
@@ -217,12 +239,18 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
                     else:
                         rep.sector = (broad[0], broad[1], st_b)
         first_new = rep.window.alert.first_date if rep.window else signal.first_date
-        rep.news = news_before(subs, first_new, rep.bars) if signal.buyers else None
+        labels = {(e.date, e.form.split(" ", 1)[1]): e.label for e in rep.events if e.form.startswith("8-K ")}
+        rep.news = news_before(subs, first_new, rep.bars, labels=labels) if signal.buyers else None
+        # the same check for EVERY insider in the window, from their own first buy
+        for b in signal.buyers:
+            first = min((r[0] for r in b.rows), default=b.date) if b.rows else b.date
+            rep.timing.append((b, first, news_before(subs, first, rep.bars, labels=labels)))
     if rep.stats is None:
         rep.missing.append("price data")
     f, s = rep.fundamentals, rep.stats
     if f:
         rep.changes = changes_since(subs, f.bs_date, today)
+    rep.listing = listing_issues(rep, subs, today)
     if f and s and f.shares:
         rep.market_cap = s.price * f.shares
         m = rep.market_cap
@@ -254,6 +282,15 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
     return rep
 
 
+def alert_trade(r):
+    """A purchase row from the alert as a history transaction."""
+    from .models import InsiderTrade
+    return InsiderTrade(owner=r.name, owner_cik=r.cik if r.cik.isdigit() else "", role=r.role, is_officer=False,
+                        is_director=False, is_ten_pct=False, code="P", date=r.date, shares=r.shares, price=r.price,
+                        acquired=True, post_shares=r.post, plan_10b5_1=False, accession="(alert)",
+                        line=r.line or ("D" if r.post is not None else ""), security="common stock" if r.post is not None else "")
+
+
 @dataclass
 class AvgStats:
     """Equal-weighted returns of a peer group (or one ETF)."""
@@ -272,6 +309,49 @@ def average_stats(stats: list) -> AvgStats | None:
     return AvgStats(avg("ret_1m"), avg("ret_3m"), avg("ret_1y"), len(stats))
 
 
+def auditor_in_context(events: list[Event], subs: dict, going_concern: str, today: date) -> list[Event]:
+    """An auditor dismissal is usually routine, but not after a late filing, a restatement or going-concern
+    doubt in the 12 months before it: then it is a red flag."""
+    rec = ((subs or {}).get("filings") or {}).get("recent") or {}
+    rows = list(zip(rec.get("filingDate", []), rec.get("form", []), rec.get("items", [])))
+    out = []
+    for e in events:
+        if e.form == "8-K 4.01" and e.severity != "red":
+            lo = (date.fromisoformat(e.date) - timedelta(days=365)).isoformat()
+            why = set()
+            for d, form, items in rows:
+                if lo <= d <= e.date:
+                    if form.startswith("NT 10-"):
+                        why.add(f"late filing ({d})")
+                    if form.startswith("8-K") and "4.02" in str(items):
+                        why.add(f"restatement ({d})")
+            if going_concern:
+                why.add("going-concern doubt")
+            if why:
+                e = Event(e.date, e.form, "Auditor change amid " + ", ".join(sorted(why)), "red", e.accession, e.doc)
+        out.append(e)
+    return out
+
+
+def listing_issues(rep: Report, subs: dict, today: date) -> list[str]:
+    """Exchange-listing problems: price under $1, Nasdaq equity under $2.5M, a deficiency notice (8-K 3.01)."""
+    out = []
+    exch = " ".join(rep.exchanges).lower()
+    listed = "nasdaq" in exch or "nyse" in exch
+    s, f = rep.stats, rep.fundamentals
+    if listed and s and s.price < 1.0:
+        out.append(f"price ${s.price:.2f} under the $1 minimum bid")
+    if "nasdaq" in exch and f and f.equity is not None and f.equity < 2.5e6:
+        out.append(f"equity {usd(f.equity)} under Nasdaq's $2.5M minimum")
+    rec = ((subs or {}).get("filings") or {}).get("recent") or {}
+    lo = (today - timedelta(days=365)).isoformat()
+    notices = sorted({d for d, form, items in zip(rec.get("filingDate", []), rec.get("form", []), rec.get("items", []))
+                      if form == "8-K" and "3.01" in str(items) and d >= lo})
+    if notices:
+        out.append(f"listing deficiency notice (8-K 3.01, {', '.join(notices[-2:])})")
+    return out
+
+
 def context_flags(rep: Report) -> list[tuple[int, str]]:
     """Risk flags from what changed recently: deals/new debt since the balance sheet, dividend cut, guidance cut."""
     out = []
@@ -284,6 +364,9 @@ def context_flags(rep: Report) -> list[tuple[int, str]]:
         out.append((6, f"Dividend cut: ${new:,.2f} a quarter (quarter to {end}) vs ${old:,.2f} within the past year"))
     if rep.guidance:
         out.append((6, f"Guidance withdrawn or lowered ({rep.guidance[0]})"))
+    for issue in rep.listing:
+        if "3.01" not in issue:                  # the 3.01 notice itself is already a red-flag filing
+            out.append((6, f"Listing risk: {issue}"))
     return out
 
 
@@ -326,9 +409,9 @@ def sector_line(s: StockStats, sector, prefix: str = "") -> str:
     etf, label, e = sector
     parts = [f"{n} {pct(a)} vs {pct(b)}" for n, a, b in (("1m", s.ret_1m, e.ret_1m), ("3m", s.ret_3m, e.ret_3m),
                                                          ("1y", s.ret_1y, e.ret_1y)) if a is not None and b is not None]
-    how = compare(s.ret_1m, e.ret_1m)
+    how = compare(s.ret_1m, e.ret_1m, s.ret_3m, e.ret_3m)
     note = {"with": "moving with its group", "worse": "falling behind its group (company-specific?)",
-            "better": "beating its group"}.get(how, "")
+            "better": "beating its group", "mixed": "mixed vs its group (1m and 3m disagree)"}.get(how, "")
     name = prefix or ("Peers" if etf.startswith("peers") else "Sector")
     where = f"{_e(label)}, {etf.replace('peers: ', 'avg of ')}"
     return f"{name} ({where}): " + ", ".join(parts) + (f": {note}" if note else "")
@@ -369,6 +452,14 @@ def _buyer_lines(L: list, rep: Report, b, c, w) -> None:
         L.append(f"   ℹ️ Board seat tied to an investment deal: “{_e(q)}”")
     if c.granted_shares > 0 and b is sig.buyers[0]:
         L.append(f"   Received {c.granted_shares:,.0f} sh from the company vs {c.bought_shares:,.0f} bought on the open market (12m)")
+
+
+def render(rep: Report, detail: str = "compact", label: str = "INSIDER ANALYSIS") -> str:
+    """The message for Telegram: compact (default) or the full long report."""
+    if detail == "full":
+        return format_report(rep, label=label)
+    from .compact import format_compact
+    return format_compact(rep)
 
 
 def format_report(rep: Report, label: str = "ANALYSIS", max_len: int = 7600) -> str:

@@ -261,7 +261,7 @@ def test_signal_score_levels():
     assert score_signal(solo, [ctx()], None)[0] == 38 and conviction_band(38) == "Low"     # 18 + 20
     assert score_signal(solo, [ctx(prior_buys=0)], FULL)[0] == 48                           # + first buy
     small = sig_of(b("a", "1", "Director", 30_000))
-    assert score_signal(small, [ctx()], None)[0] == 16                                      # 6 + 10
+    assert score_signal(small, [ctx()], None)[0] == 11                                      # 6 + 10 - 5 (no officer)
 
 
 def test_signal_penalties_and_bounds():
