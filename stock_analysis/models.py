@@ -11,6 +11,7 @@ class Bar:
     low: float
     close: float
     volume: float
+    adj: float | None = None        # close adjusted for dividends/distributions (total return), when the feed has it
 
 
 @dataclass(frozen=True)

@@ -79,14 +79,23 @@ companies per run; any company that can't be analysed in time gets its plain ale
 It uses **free data only**: SEC EDGAR (filings, financials, Form 4 history) and free price feeds
 (Stooq, with Yahoo as a fallback). It ships **switched off**.
 
-**`DETAIL=compact` (default)** sends about 10-14 lines: what triggered it; one header line (checklist
-result, buy score, risk score, volatility, stop); ⛔ red flags and ⚠️ failed checks only (passing checks
-are implied); one line per insider (role, amount @ price, dates, % added to holdings, 1st/Nth buy in 12
-months, "Xd after [news]"; • new in this alert, ◦ earlier in the window); price vs the insiders' blend and
-vs the most senior buyer; returns vs the industry group and the sector fund (1m/3m/1y); company figures
-and valuation; the risk flags with points; one line of levels; SEC-to-send time and Form 4 links.
-No disclaimers, score breakdowns or data-source notes (those go to the analysis log). A ⚠️ appears if the
-price is stale (a whole trading day missing). **`DETAIL=full`** sends the long report below (debugging).
+**`DETAIL=compact` (default)** sends about 25-35 short lines for reading on a phone: a two-line header
+(checklist result, buy score, risk score; ⛔ red-flag filings), then bold sections **THE BUY** (each insider
+on two lines: name and role, then amount @ price, % added to holdings, 1st/Nth buy in 12 months, news
+it followed; • new in this alert, ◦ earlier in the window; a news note shared by everyone is shown once),
+**STOCK** (price vs today's buy, vs the 30-day average and vs the most senior buyer; 1m/3m/1y vs the
+industry group and sector fund; yield stocks show yield, the payout trend, coverage and returns with
+payouts), **COMPANY** (last 12 months), **RISKS** (one ⚠️ per line, no points) and **LEVELS**, then the
+SEC-to-send time and Form 4 links. No disclaimers, score breakdowns or data-source notes (those go to the
+analysis log). **`DETAIL=full`** sends the long report below (debugging).
+
+Yield stocks (REITs, partnerships, BDCs, 5%+ yields): payout coverage = (operating cash flow - capex) /
+distributions paid, over 12 months and the latest quarter; under 1.0x is a risk and a checklist warning.
+Revenue with large hedge gains/losses inside it is shown excluding hedges, and a net loss that is mostly
+unrealized hedge losses is labelled so. Insiders with 10+ buys in 12 months inside a +/-10% price band are
+labelled "accumulation program" and the score is capped at Moderate. Related-party deals naming a buyer
+or their family (recent 10-Q/10-K, press releases and the past year's deal 8-Ks) are flagged. The cash
+runway counts undrawn credit lines when reported and is skipped above a $2B market cap.
 
 What the report contains
 0. **Checklist** (at the top): one line, `CLEAN`, `MIXED` or `RED FLAGS`, plus eight checks marked

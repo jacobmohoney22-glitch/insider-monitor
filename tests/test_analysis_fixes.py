@@ -167,6 +167,7 @@ def test_debt_total_tag_is_not_added_to_its_own_current_portion():
 def test_short_term_investments_count_toward_runway():
     f = extract_fundamentals(_bs(ShortTermInvestments=(300e6, "2026-09-30")))
     f.cash, f.ocf, f.net_income = 20e6, -100e6, -110e6
+    f.ocf_ttm, f.ni_ttm = f.ocf, f.net_income                                  # (12-month figures follow the test)
     text = " | ".join(t for _, t in assess(f, None, [], None, None).flags)
     assert f.liquid == pytest.approx(320e6) and "months of current burn" not in text
 
@@ -230,6 +231,7 @@ def test_report_shows_date_source_volatility_and_all_flag_points():
 def test_report_lists_smaller_flags_so_points_add_up():
     f = extract_fundamentals(make_facts())
     f.ocf, f.net_income, f.cash, f.debt, f.equity, f.share_growth = -100e6, -150e6, 50e6, 3000e6, 500e6, 0.25
+    f.ocf_ttm, f.ni_ttm = f.ocf, f.net_income                                  # (12-month figures follow the test)
     s = stock(avg_dollar_vol=100_000, max_dd_1y=-0.7, sma50=90, sma200=110, price=80, from_low=0.05, from_high=-0.6)
     rep = analyze(full_world(), buyer_signal(), acfg(), TODAY)
     rep.risk = assess(f, s, [], None, 30e6)

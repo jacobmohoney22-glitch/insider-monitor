@@ -158,7 +158,7 @@ def run_once(cfg: Config, client, notifier, now: datetime | None = None,
         if line:
             print(f"latency {ticker}: {secs:.0f}s from SEC acceptance to send")
         if got:
-            text = got[1] + ("\n" + line if line else "") + filing_links(purchases)
+            text = got[1] + "\n\n" + (line or "⏱") + filing_links(purchases)
         else:
             text = SEPARATOR.join(t for _, t, _, _, _ in items) + ("\n" + line if line else "")
         ok = notifier.send(text)

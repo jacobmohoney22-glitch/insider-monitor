@@ -1,5 +1,6 @@
 """Second round of feedback (items 12-18 and the compact message), on real QTRX / ELWT / XRN filings."""
 import json
+import re
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -104,8 +105,69 @@ def test_compact_message():
     rep = __import__("stock_analysis.report", fromlist=["analyze"]).analyze(full_world(), buyer_signal(), acfg(), TODAY)
     text = render(rep, "compact")
     lines = text.splitlines()
-    assert lines[0].startswith("🚨 <b>ACME</b>") and 6 <= len(lines) <= 14
+    assert lines[0].startswith("🚨 <b>ACME</b>") and 12 <= len(lines) <= 34
+    for head in ("THE BUY", "STOCK", "COMPANY", "RISKS", "LEVELS"):
+        assert f"<b>{head}</b>" in text, head
+    assert max(len(l) for l in lines) <= 160                     # short lines for a phone
     for gone in ("Not a forecast", "Summary of the details", "not predictions", "backup price source", "+25 ", "debt is judged"):
         assert gone not in text, gone
-    assert any(l.startswith("Lvls: stop ") for l in lines) and any(l.startswith("Ret 1m/3m/1y") for l in lines)
+    assert any(l.startswith("Stop $") for l in lines) and any(l.startswith("1m ") for l in lines)
+    for abbr in (" ins ", "hldg", "Lvls", "Ret ", "Px ", " NI "):
+        assert abbr not in text, abbr
+    assert not any(re.search(r"\+\d+$", l) for l in lines if l.startswith("⚠️"))   # no score points
     assert "1 · The buy" in render(rep, "full")
+
+
+# ---------- third round (items 19-23, runway) on TXO / CLF ----------
+from stock_analysis.fundamentals import extract_fundamentals  # noqa: E402
+from stock_analysis.models import Bar, InsiderTrade  # noqa: E402
+from stock_analysis.report import accumulation_programs, related_party_deals, total_returns  # noqa: E402
+from stock_analysis.risk import assess  # noqa: E402
+
+
+def test_txo_payout_coverage_and_hedges():
+    f = extract_fundamentals(json.loads((REAL / "txo_facts.json").read_text()))
+    assert [round(x, 2) for _, x in f.dpu][-3:] == [0.36, 0.40, 0.44]                  # payout trend
+    assert f.coverage_ttm == pytest.approx(0.632, abs=0.01)                            # (OCF - capex) / distributions
+    assert f.coverage_q == pytest.approx(-0.239, abs=0.01)                             # Q3: not covered at all
+    assert f.hedge_q == -57_935_000 and f.rev_ex_hedge                                 # hedges swung reported revenue
+    assert f.q_rev_yoy > 0                                                             # ex-hedges: up, not "-45%"
+    r = assess(f, None, [], None, 699e6)
+    assert any("mostly from hedges" in t for _, t in r.flags)
+
+
+def test_runway_counts_credit_lines_and_skips_large_caps():
+    f = extract_fundamentals(json.loads((REAL / "txo_facts.json").read_text()))
+    f.ocf_ttm, f.cash, f.short_inv, f.revolver = -60e6, 10e6, None, None
+    small = " ".join(t for _, t in assess(f, None, [], None, 500e6).flags)
+    assert "cover only 2 months" in small
+    f.revolver = 200e6
+    assert "undrawn credit cover about 3.5 years" not in " ".join(t for _, t in assess(f, None, [], None, 500e6).flags)
+    assert "months of current burn" not in " ".join(t for _, t in assess(f, None, [], None, 500e6).flags)
+    f.revolver = None
+    assert "burn" not in " ".join(t for _, t in assess(f, None, [], None, 6.4e9).flags)   # CLF-size: skipped
+
+
+def test_accumulation_program():
+    def t(d, p):
+        return InsiderTrade(owner="SIMPSON BOB R", owner_cik="9", role="Director", is_officer=False, is_director=True,
+                            is_ten_pct=True, code="P", date=d, shares=1000, price=p, acquired=True, post_shares=None,
+                            plan_10b5_1=False, accession="a")
+    trades = [t(f"2026-{m:02d}-15", p) for m, p in zip(range(1, 13), [13.2, 13.0, 12.8, 13.5, 13.1, 12.9, 13.3, 12.7, 13.0, 12.6, 12.9, 12.6])]
+    sig = Signal("TXO", buyers=[Buyer("SIMPSON BOB R", "9", "Director", 1000, 12.6, 12600, "2026-12-10")])
+    prog = accumulation_programs(sig, trades, date(2026, 12, 20))
+    assert prog["SIMPSON BOB R"][2] == 12 and 12.5 <= prog["SIMPSON BOB R"][0] < prog["SIMPSON BOB R"][1] <= 13.5
+    assert accumulation_programs(sig, trades[:5], date(2026, 12, 20)) == {}             # 5 buys is not a program
+
+
+def test_related_party_deal_found_in_deal_8k():
+    hits = related_party_deals(["SIMPSON BOB R"], [("2026-05-28", txt("txo_8k_2026-05-28.txt"))])
+    assert hits and hits[0][0] == "2026-05-28" and "family members of Mr. Bob R. Simpson" in hits[0][1]
+    assert related_party_deals(["Decker Mark"], [("2026-05-28", txt("txo_8k_2026-05-28.txt"))]) == []
+
+
+def test_total_return_uses_adjusted_closes():
+    bars = [Bar(f"d{i:03d}", 10, 10, 10, 10.0, 1, 10.0 * (1 + 0.14 * i / 252)) for i in range(260)]
+    r1m, r3m, r1y = total_returns(bars)
+    assert r1y == pytest.approx(0.14 / (1 + 0.14 * 7 / 252) , abs=0.01)                  # flat price, +14% with payouts
+    assert total_returns([Bar("d", 1, 1, 1, 1.0, 1)] * 300) == (None, None, None)       # no adjusted closes: unknown

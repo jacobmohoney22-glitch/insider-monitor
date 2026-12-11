@@ -27,7 +27,7 @@ CHANGE_ITEMS = {"2.01": "acquisition or sale completed", "2.03": "new debt", "3.
                 "5.01": "change in control"}
 
 
-SENTENCE_END = re.compile(r"(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bJr\.)(?<!\bSr\.)(?<!\bMrs\.)(?<!\bInc\.)(?<!\bNo\.)(?<=[.;])\s+")
+SENTENCE_END = re.compile(r"(?<!\s[A-Z]\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bJr\.)(?<!\bSr\.)(?<!\bMrs\.)(?<!\bInc\.)(?<!\bNo\.)(?<=[.;])\s+")
 
 
 def sentences(t: str) -> list[str]:

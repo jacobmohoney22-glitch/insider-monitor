@@ -80,18 +80,33 @@ def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
                 flag(p, f"Small company: market cap about ${market_cap / 1e6:,.0f}M")
                 break
     if f:
-        if not financial:
-            if f.ocf is not None and f.ocf < 0:
-                flag(6 if (f.net_income or 0) >= 0 else 10, "Operating cash flow is negative")
-                liquid = f.liquid
-                if liquid is not None:
-                    runway = liquid / abs(f.ocf)
-                    if runway < 1:
-                        flag(12, f"Cash and short-term investments cover only {runway * 12:.0f} months of current burn")
-                    elif runway < 2:
-                        flag(6, f"Cash and short-term investments cover about {runway:.1f} years of current burn")
-            elif f.net_income is not None and f.net_income < 0:
+        ni = f.ni_ttm if getattr(f, "ni_ttm", None) is not None else f.net_income
+        hedge_loss = getattr(f, "hedge_unreal_ttm", None)
+        hedge_driven = ni is not None and ni < 0 and hedge_loss is not None and hedge_loss < 0 and ni - hedge_loss >= 0
+        def net_loss_flag():
+            if hedge_driven:
+                flag(0, f"Net loss is hedge-driven: unrealized hedge loss ${abs(hedge_loss) / 1e6:,.0f}M over 12 months")
+            elif hedge_loss is not None and hedge_loss < 0 and abs(hedge_loss) >= 0.5 * abs(ni):
+                flag(1, f"Net loss mostly from hedges: ${abs(hedge_loss) / 1e6:,.0f}M of ${abs(ni) / 1e6:,.0f}M is unrealized hedge losses")
+            else:
                 flag(3, "Reported a net loss")
+        if not financial:
+            ocf = f.ocf_ttm if getattr(f, "ocf_ttm", None) is not None else f.ocf      # latest 12 months, not last FY
+            if ocf is not None and ocf < 0:
+                flag(6 if (ni or 0) >= 0 else 10, "Operating cash flow is negative")
+                liquid = f.liquid
+                if liquid is not None and (f.revolver or 0) > 0:
+                    liquid += f.revolver                       # undrawn credit line counts as available cash
+                # big companies fund themselves through credit lines that are rarely tagged: skip the runway test
+                if liquid is not None and not (market_cap and market_cap > 2e9):
+                    runway = liquid / abs(ocf)
+                    src = "Cash, short-term investments and undrawn credit" if f.revolver else "Cash and short-term investments"
+                    if runway < 1:
+                        flag(12, f"{src} cover only {runway * 12:.0f} months of current burn")
+                    elif runway < 2:
+                        flag(6, f"{src} cover about {runway:.1f} years of current burn")
+            elif ni is not None and ni < 0:
+                net_loss_flag()
             if f.equity is not None and f.equity <= 0 and (f.debt or 0) > 0:
                 flag(8, "Shareholder equity is zero or negative while carrying debt")
             elif f.debt_to_equity is not None:
@@ -101,8 +116,8 @@ def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
                     flag(5, f"Notable debt: {f.debt_to_equity:.1f}x equity")
         else:
             # banks, lenders, insurers, REITs: leverage is measured as equity cushion vs total assets
-            if f.net_income is not None and f.net_income < 0:
-                flag(3, "Reported a net loss")
+            if ni is not None and ni < 0:
+                net_loss_flag()
             eta = f.equity_to_assets
             if f.equity is not None and f.equity <= 0:
                 flag(10, "Shareholder equity is zero or negative")
@@ -115,10 +130,11 @@ def assess(f: Fundamentals | None, s: StockStats | None, events: list[Event],
                 flag(8, f"Share count grew {f.share_growth:.0%} (dilution, or a merger: check)")
             elif f.share_growth > 0.05:
                 flag(4, f"Share count grew {f.share_growth:.0%}")
+        exh = " (excluding hedges)" if getattr(f, "rev_ex_hedge", False) else ""
         if f.rev_growth is not None and f.rev_growth < -0.10:
-            flag(5, f"Revenue fell {abs(f.rev_growth):.0%} last fiscal year")
+            flag(5, f"Revenue fell {abs(f.rev_growth):.0%} last fiscal year{exh}")
         if f.q_rev_yoy is not None and f.q_rev_yoy < -0.10:
-            flag(4, f"Latest quarter revenue down {abs(f.q_rev_yoy):.0%} year over year")
+            flag(4, f"Latest quarter revenue down {abs(f.q_rev_yoy):.0%} year over year{exh}")
     for e in events:          # an orderly CEO/CFO exit (left for another job) still adds some uncertainty
         if e.severity == "watch" and re.search(r"\b(CEO|CFO)\b.*\b(left|resigned|retiring)", e.label):
             flag(4, f"{e.label} ({e.date})")

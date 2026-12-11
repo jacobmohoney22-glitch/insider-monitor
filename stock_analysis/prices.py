@@ -40,13 +40,18 @@ def parse_yahoo_chart(payload: dict) -> list[Bar]:
     except (KeyError, IndexError, TypeError):
         raise ProviderBlocked("unexpected Yahoo response")
     from datetime import datetime, timezone
+    try:
+        adj = res["indicators"]["adjclose"][0]["adjclose"]
+    except (KeyError, IndexError, TypeError):
+        adj = None
     bars = []
     for i, t in enumerate(ts):
         o, h, l, c = (_f(q[k][i]) for k in ("open", "high", "low", "close"))
         if None in (o, h, l, c):
             continue
         d = datetime.fromtimestamp(t, timezone.utc).date().isoformat()
-        bars.append(Bar(d, o, h, l, c, _f(q["volume"][i]) or 0.0))
+        a = _f(adj[i]) if adj is not None and i < len(adj) else None
+        bars.append(Bar(d, o, h, l, c, _f(q["volume"][i]) or 0.0, a))
     return sorted(bars, key=lambda b: b.date)
 
 

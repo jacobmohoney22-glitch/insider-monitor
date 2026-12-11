@@ -229,6 +229,11 @@ def decide(rep) -> Verdict:
             found.append(f"dividend cut ${old:,.2f} → ${new:,.2f}/qtr")
         if getattr(rep, "guidance", None):
             found.append(f"guidance withdrawn or lowered ({rep.guidance[0]})")
+        if getattr(rep, "related", None):
+            found.append(f"related-party deal ({rep.related[0][0]})")
+        cov = getattr(f, "coverage_ttm", None) if f is not None else None
+        if getattr(rep, "yield_stock", False) and cov is not None and cov < 1.0:
+            found.append(f"payout coverage {cov:.2f}x")
         if r is not None and any("more stock issuance likely" in t for _, t in r.flags):
             found.append("shelf + new debt: dilution risk")
         if f is not None or found:

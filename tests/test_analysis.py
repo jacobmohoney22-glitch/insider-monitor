@@ -295,6 +295,7 @@ def test_risk_bands_and_empty_inputs():
 def test_risk_flags_fire_for_a_struggling_company():
     f = extract_fundamentals(make_facts())
     f.ocf, f.net_income, f.cash = -100e6, -150e6, 50e6                                      # burning cash, 6 months runway
+    f.ocf_ttm, f.ni_ttm = f.ocf, f.net_income                                  # (12-month figures follow the test)
     f.debt, f.equity, f.share_growth = 3000e6, 500e6, 0.25
     s = stock(vol_ann=0.9, avg_dollar_vol=100_000, max_dd_1y=-0.7, sma50=90, sma200=110, price=80, from_low=0.05)
     ev = recent_events(make_subs(eight_ks=[("2026-10-01", "3.01"), ("2026-10-05", "4.02")]), TODAY)
@@ -440,6 +441,7 @@ def test_price_damage_is_one_capped_flag():
 def test_financial_companies_skip_debt_and_cash_flow_flags():
     f = extract_fundamentals(make_facts())
     f.ocf, f.net_income, f.cash, f.debt, f.equity = -500e6, 100e6, 50e6, 9000e6, 1000e6
+    f.ocf_ttm, f.ni_ttm = f.ocf, f.net_income                                  # (12-month figures follow the test)
     normal = " | ".join(t for _, t in assess(f, stock(), [], HistoryStats(), 5e9).flags)
     fin = " | ".join(t for _, t in assess(f, stock(), [], HistoryStats(), 5e9, financial=True).flags)
     assert "Heavy debt" in normal and "cash flow is negative" in normal

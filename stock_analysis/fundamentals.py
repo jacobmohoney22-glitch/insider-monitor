@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 REV = ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
@@ -9,7 +9,21 @@ NET_INCOME = ["NetIncomeLoss", "ProfitLoss"]
 OP_INCOME = ["OperatingIncomeLoss"]
 GROSS = ["GrossProfit"]
 OCF = ["NetCashProvidedByUsedInOperatingActivities"]
-CAPEX = ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"]
+CAPEX = ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
+         "PaymentsToExploreAndDevelopOilAndGasProperties", "PaymentsToAcquireOilAndGasPropertyAndEquipment",
+         "PaymentsToAcquireOilAndGasProperty"]
+# cash paid out to holders (dividends / partnership distributions)
+DIST_PAID = ["PaymentsOfDividends", "PaymentsOfDividendsCommonStock", "PaymentsOfCapitalDistribution",
+             "DistributionMadeToLimitedPartnerCashDistributionsPaid", "PaymentsOfDistributionsToAffiliates",
+             "PaymentsOfOrdinaryDividends"]
+# per unit / per share, quarterly
+DPU = ["CommonStockDividendsPerShareDeclared", "CommonStockDividendsPerShareCashPaid",
+       "DistributionMadeToLimitedPartnerDistributionsPaidPerUnit", "DistributionMadeToLimitedPartnerDistributionsDeclaredPerUnit",
+       "PartnersCapitalDistributionAmountPerShare", "DistributionMadeToLimitedLiabilityCompanyLLCMemberDistributionsPaidPerUnit"]
+REVOLVER = ["LineOfCreditFacilityRemainingBorrowingCapacity", "LineOfCreditFacilityCurrentBorrowingCapacity"]
+HEDGE_GL = ["DerivativeGainLossOnDerivativeNet", "GainLossOnDerivativeInstrumentsNetPretax"]
+HEDGE_UNREAL = ["UnrealizedGainLossOnDerivatives", "DerivativeInstrumentsNotDesignatedAsHedgingInstrumentsGainLossNet"]
+REV_EX_HEDGE = ["RevenueFromContractWithCustomerExcludingAssessedTax", "RevenueFromContractWithCustomerIncludingAssessedTax"]
 CASH = ["CashAndCashEquivalentsAtCarryingValue", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"]
 ASSETS, LIAB = ["Assets"], ["Liabilities"]
 EQUITY = ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]
@@ -192,6 +206,44 @@ def ttm(facts: dict, tags: list[str]) -> tuple[float, str] | None:
     return best
 
 
+def quarter_from_ytd(facts: dict, tags: list[str]) -> tuple[float, str] | None:
+    """Latest standalone quarter: a tagged 3-month figure, or this year-to-date minus the previous one
+    (cash-flow statements are only reported year-to-date)."""
+    for tag in tags:
+        es = [e for e in _entries(facts, tag, "USD") if "start" in e and str(e.get("form", "")).startswith(("10-Q", "10-K"))]
+        if not es:
+            continue
+        end = max(e["end"] for e in es)
+        q3 = [e for e in es if e["end"] == end and 80 <= _days(e["start"], e["end"]) <= 100]
+        if q3:
+            return float(max(q3, key=lambda e: e.get("filed", ""))["val"]), end
+        cur = [e for e in es if e["end"] == end]
+        if not cur:
+            continue
+        c = max(cur, key=lambda e: _days(e["start"], e["end"]))
+        span = _days(c["start"], c["end"])
+        if span < 80:
+            continue
+        prev = [e for e in es if e["start"] == c["start"] and 0 < _days(e["end"], c["end"]) <= 100]
+        if prev:
+            p = max(prev, key=lambda e: e["end"])
+            return float(c["val"]) - float(p["val"]), end
+    return None
+
+
+def payout_series(facts: dict, n: int = 5) -> list[tuple[str, float]]:
+    """Quarterly dividend / distribution per share or unit, oldest first (the last n quarters)."""
+    for tag in DPU:
+        qs: dict[str, float] = {}
+        for e in _entries(facts, tag, "USD/shares"):
+            span = _days(e["start"], e["end"]) if "start" in e else None
+            if span is None or 80 <= span <= 100:
+                qs[e["end"]] = float(e["val"])
+        if qs:
+            return sorted(qs.items())[-n:]
+    return []
+
+
 def dividend_cut(facts: dict, drop: float = 0.20) -> tuple[float, float, str] | None:
     """(old, new, quarter end) when the latest quarterly dividend per share is at least 20% below the
     highest of the four quarters before it."""
@@ -253,6 +305,32 @@ class Fundamentals:
     ffo_ttm: float | None = None            # REIT funds from operations, last 12 months (estimated)
     gains_ttm: float | None = None          # property-sale gains inside net income, last 12 months
     dividend_cut: tuple[float, float, str] | None = None   # (old, new quarterly dividend, quarter end)
+    ocf_ttm: float | None = None
+    capex_ttm: float | None = None
+    ocf_q: float | None = None              # latest quarter (from year-to-date differences)
+    capex_q: float | None = None
+    dist_paid_ttm: float | None = None      # dividends / distributions paid in cash
+    dist_paid_q: float | None = None
+    dpu: list = field(default_factory=list) # [(quarter end, per-share/unit payout)], oldest first, last 5
+    revolver: float | None = None           # undrawn credit line, when tagged
+    hedge_q: float | None = None            # derivative gain(+)/loss(-) inside revenue, latest quarter
+    hedge_unreal_ttm: float | None = None   # unrealized derivative gain/loss, last 12 months
+    rev_ex_hedge: bool = False              # revenue figures shown exclude hedges
+
+    @property
+    def fcf_ttm(self):
+        return self.ocf_ttm - (self.capex_ttm or 0.0) if self.ocf_ttm is not None else None
+
+    @property
+    def coverage_ttm(self):
+        """(operating cash - capex) / distributions paid: a proxy for distributable-cash coverage."""
+        return self.fcf_ttm / self.dist_paid_ttm if self.fcf_ttm is not None and self.dist_paid_ttm else None
+
+    @property
+    def coverage_q(self):
+        if self.ocf_q is None or not self.dist_paid_q:
+            return None
+        return (self.ocf_q - (self.capex_q or 0.0)) / self.dist_paid_q
 
     @property
     def rev_growth(self):
@@ -342,6 +420,33 @@ def extract_fundamentals(facts: dict | None) -> Fundamentals | None:
             imp = fresh(ttm(facts, RE_IMPAIR))
             f.ffo_ttm = f.ni_ttm + da[0] - (f.gains_ttm or 0.0) + (imp[0] if imp else 0.0)
     f.dividend_cut = dividend_cut(facts)
+    # cash flow for the last 12 months and the latest quarter (cash-flow items are reported year-to-date)
+    for attr, tags in (("ocf", OCF), ("capex", CAPEX), ("dist_paid", DIST_PAID)):
+        got = ttm(facts, tags)
+        if got and f.ttm_end and abs(_days(got[1], f.ttm_end)) > 100:
+            got = None
+        f.__dict__[attr + "_ttm"] = got[0] if got else None
+        q = quarter_from_ytd(facts, tags)
+        f.__dict__[attr + "_q"] = q[0] if q and (not f.ttm_end or abs(_days(q[1], f.ttm_end)) <= 100) else None
+    f.dpu = payout_series(facts)
+    if f.dpu and f.ttm_end and _days(f.dpu[-1][0], f.ttm_end) > 200:
+        f.dpu = []                                  # no payout in the last couple of quarters
+    rv = instant(facts, REVOLVER)
+    f.revolver = float(rv["val"]) if rv and (not f.bs_date or abs(_days(rv["end"], f.bs_date)) <= 100) else None
+    # hedges booked inside revenue swing it around: measure revenue without them when they are large
+    hq = quarter_from_ytd(facts, HEDGE_GL)
+    rq = quarter_from_ytd(facts, REV)
+    if hq and rq and hq[1] == rq[1] and rq[0] and abs(hq[0]) > 0.10 * abs(rq[0]):
+        f.hedge_q = hq[0]
+        ex = quarter_yoy(facts, REV_EX_HEDGE)
+        if ex:
+            f.q_end, f.q_rev_yoy, f.rev_ex_hedge = ex[0], ex[1], True
+        rev_ex = annual(facts, REV_EX_HEDGE)
+        if rev_ex:
+            f.revenue, f.revenue_prev = val(rev_ex), val(rev_ex, 1)
+    un = ttm(facts, HEDGE_UNREAL)
+    if un and f.ttm_end and abs(_days(un[1], f.ttm_end)) <= 100:
+        f.hedge_unreal_ttm = un[0]
     if f.revenue is None and f.assets is None and f.net_income is None:
         return None
     return f

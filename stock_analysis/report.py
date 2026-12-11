@@ -59,6 +59,11 @@ class Report:
     timing: list = field(default_factory=list)           # (buyer, first buy date in window, NewsCheck) per insider
     listing: list[str] = field(default_factory=list)     # exchange-listing problems (price, equity, deficiency notice)
     exchanges: list[str] = field(default_factory=list)
+    payout_yield: float | None = None                    # latest quarterly payout x4 / price
+    yield_stock: bool = False
+    total_ret: tuple = (None, None, None)                # stock 1m/3m/1y with distributions
+    programs: dict = field(default_factory=dict)         # buyer -> (low, high, buys in 12m): standing buy programs
+    related: list = field(default_factory=list)          # (date, sentence) related-party deals naming a buyer
     price_provider: str = ""
     events: list[Event] = field(default_factory=list)
     history: HistoryStats | None = None
@@ -175,6 +180,17 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
                     if x:
                         press.append((d, text_of(x)))
         docs += press
+        # deal 8-Ks (agreements signed / deals closed) from the past year: related-party sales are disclosed there
+        deals = sorted(((d, a, p) for d, f_, it, a, p in zip(rec.get("filingDate", []), rec.get("form", []), rec.get("items", []),
+                                                            rec.get("accessionNumber", []), rec.get("primaryDocument", []))
+                        if f_ == "8-K" and p and d >= (today - timedelta(days=365)).isoformat()
+                        and set(str(it).replace(" ", "").split(",")) & {"1.01", "2.01"}), reverse=True)[:3]
+        for d, acc, p in deals:
+            if acc in texts:
+                continue
+            x = guard("deal filing", lambda acc=acc, p=p: src.filing_text(cik, acc, p))
+            if x:
+                docs.append((d, text_of(x)))
         # the latest proxy statement lists every director's board title ("Chair of the Board")
         proxy = max(((d, a, p) for d, f_, a, p in zip(rec.get("filingDate", []), rec.get("form", []),
                                                       rec.get("accessionNumber", []), rec.get("primaryDocument", []))
@@ -219,12 +235,14 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
             if spy and spy[0]:
                 rep.spy = compute_stats(spy[0])
             def bench(symbols):
-                stats = []
+                stats, totals = [], []
                 for sym in symbols:
                     got_s = guard("sector comparison", lambda sym=sym: src.prices(sym))
                     if got_s and got_s[0]:
                         stats.append(compute_stats(got_s[0]))
-                return average_stats(stats)
+                        totals.append(total_returns(got_s[0]))
+                return average_stats(stats, totals)
+            rep.total_ret = total_returns(bars)
             sub = sub_industry(rep.sic, rep.reit_kind, signal.ticker)
             broad = sector_for(rep.sic)
             if sub:
@@ -251,6 +269,18 @@ def analyze(src, signal: Signal, acfg: AnalysisConfig, today: date) -> Report:
     if f:
         rep.changes = changes_since(subs, f.bs_date, today)
     rep.listing = listing_issues(rep, subs, today)
+    if f and f.dpu and s:
+        rep.payout_yield = f.dpu[-1][1] * 4 / s.price if s.price else None
+    rep.yield_stock = is_yield_stock(rep)
+    if signal.buyers:
+        rep.programs = accumulation_programs(signal, trades, today)
+        rep.related = related_party_deals([b.name for b in signal.buyers], docs)
+        if rep.programs and rep.conviction:
+            top = max(signal.buyers, key=lambda b: b.usd)
+            if top.name in rep.programs and rep.conviction[0] > 64:
+                sc, band, why = rep.conviction
+                why = why + [f"capped at Moderate: {top.name} buys on a standing program"]
+                rep.conviction = (64, conviction_band(64), why)
     if f and s and f.shares:
         rep.market_cap = s.price * f.shares
         m = rep.market_cap
@@ -293,20 +323,89 @@ def alert_trade(r):
 
 @dataclass
 class AvgStats:
-    """Equal-weighted returns of a peer group (or one ETF)."""
+    """Equal-weighted returns of a peer group (or one ETF); tr_* include dividends/distributions."""
     ret_1m: float | None
     ret_3m: float | None
     ret_1y: float | None
     n: int = 1
+    tr_1m: float | None = None
+    tr_3m: float | None = None
+    tr_1y: float | None = None
 
 
-def average_stats(stats: list) -> AvgStats | None:
+def total_returns(bars) -> tuple:
+    """(1m, 3m, 1y) returns on dividend-adjusted closes, when the price feed gives them."""
+    adj = [b.adj for b in bars or []]
+    if not adj or any(a is None or a <= 0 for a in adj[-253:]):
+        return None, None, None
+    r = lambda n: adj[-1] / adj[-1 - n] - 1 if len(adj) > n else None
+    return r(21), r(63), r(252)
+
+
+def average_stats(stats: list, totals: list | None = None) -> AvgStats | None:
     if not stats:
         return None
-    def avg(attr):
-        xs = [getattr(x, attr) for x in stats if getattr(x, attr) is not None]
+    def avg(xs):
+        xs = [x for x in xs if x is not None]
         return sum(xs) / len(xs) if xs else None
-    return AvgStats(avg("ret_1m"), avg("ret_3m"), avg("ret_1y"), len(stats))
+    out = AvgStats(avg([s.ret_1m for s in stats]), avg([s.ret_3m for s in stats]), avg([s.ret_1y for s in stats]), len(stats))
+    if totals:
+        out.tr_1m, out.tr_3m, out.tr_1y = (avg([t[i] for t in totals]) for i in range(3))
+    return out
+
+
+YIELD_NAME = re.compile(r"\b(L\.?P\.?|Partners,? L\.?P\.?|Royalty Trust|BDC)\b", re.I)
+
+
+def is_yield_stock(rep) -> bool:
+    """REITs, partnerships (MLPs), BDCs and anything yielding 5%+: judged on payout and coverage."""
+    if rep.sic in ("6798", "6726") or YIELD_NAME.search(rep.name or ""):
+        return True
+    return bool(rep.payout_yield and rep.payout_yield >= 0.05)
+
+
+def accumulation_programs(signal, trades, today: date) -> dict:
+    """Insiders with 10+ open-market buys in 12 months, mostly within +/-10% of their median price:
+    a standing program, not a new view. {name: (low, high, count)}."""
+    lo = (today - timedelta(days=365)).isoformat()
+    out = {}
+    for b in signal.buyers:
+        px = sorted(t.price for t in trades if t.code == "P" and t.price and t.date >= lo
+                    and ((b.cik and t.owner_cik == b.cik) or t.owner.lower() == b.name.lower()))
+        if len(px) < 10:
+            continue
+        mid = px[len(px) // 2]
+        near = [p for p in px if abs(p / mid - 1) <= 0.10]
+        if len(near) >= 0.8 * len(px):
+            out[b.name] = (near[int(0.1 * (len(near) - 1))], near[int(0.9 * (len(near) - 1))], len(px))
+    return out
+
+
+_RELATED = re.compile(r"related[- ]part(?:y|ies)|\baffiliate[sd]? of\b|owned by (?:members of )?(?:the )?\w+ family|"
+                      r"family members|\bcontrolled by (?:Mr|Ms|Mrs|Dr)\b|an entity (?:owned|controlled) by", re.I)
+_DEAL = re.compile(r"\b(sale|sold|sells?|purchase[ds]?|acquir\w*|divest\w*|asset[s]? (?:were|was) sold|transaction)\b", re.I)
+
+
+def related_party_deals(names: list[str], docs: list[tuple[str, str]], limit: int = 2) -> list[tuple[str, str]]:
+    """(date, sentence) for asset sales/purchases with a related party that name a buyer (or their family)."""
+    from .context import name_parts, sentences
+    lasts = [np[1] for np in (name_parts(n) for n in names) if np]
+    if not lasts:
+        return []
+    who = re.compile(r"\b(" + "|".join(re.escape(x) for x in lasts) + r")\b")
+    out, seen = [], set()
+    for d, t in sorted(docs, reverse=True):
+        ss = sentences(t)
+        for i, s in enumerate(ss):
+            near = " ".join(ss[max(0, i - 2):i + 3])            # the deal terms are often a sentence or two away
+            if len(s) < 600 and who.search(s) and _RELATED.search(s) and _DEAL.search(near) and re.search(r"\$\s?[\d.,]+", near):
+                key = s[:80]
+                if key not in seen:
+                    seen.add(key)
+                    out.append((d, s.strip()[:240]))
+                    if len(out) >= limit:
+                        return out
+    return out
 
 
 def auditor_in_context(events: list[Event], subs: dict, going_concern: str, today: date) -> list[Event]:
@@ -364,6 +463,13 @@ def context_flags(rep: Report) -> list[tuple[int, str]]:
         out.append((6, f"Dividend cut: ${new:,.2f} a quarter (quarter to {end}) vs ${old:,.2f} within the past year"))
     if rep.guidance:
         out.append((6, f"Guidance withdrawn or lowered ({rep.guidance[0]})"))
+    f2 = rep.fundamentals
+    if rep.yield_stock and f2 and f2.coverage_ttm is not None and f2.coverage_ttm < 1.0:
+        q = f" (latest quarter {f2.coverage_q:.2f}x)" if f2.coverage_q is not None else ""
+        out.append((8, f"Payout coverage {f2.coverage_ttm:.2f}x over 12 months{q}: operating cash after capex "
+                       "doesn't cover distributions"))
+    if rep.related:
+        out.append((5, f"Related-party deal involving an insider ({rep.related[0][0]})"))
     for issue in rep.listing:
         if "3.01" not in issue:                  # the 3.01 notice itself is already a red-flag filing
             out.append((6, f"Listing risk: {issue}"))
